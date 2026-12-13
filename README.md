@@ -1,381 +1,209 @@
-# Ostris AI Toolkit
-
-AI Toolkit is an easy to use all in one training suite for diffusion models. I try to support all the latest models on consumer grade hardware. Image and video models. It can be run as a GUI or CLI. It is designed to be easy to use but still have every feature imaginable. Free and open source.
-
-
-
-## Supported Models
-
-### Image
-- [black-forest-labs/FLUX.1-dev](https://huggingface.co/black-forest-labs/FLUX.1-dev) (FLUX.1)
-- [black-forest-labs/FLUX.2-dev](https://huggingface.co/black-forest-labs/FLUX.2-dev) (FLUX.2)
-- [black-forest-labs/FLUX.2-klein-base-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B) (FLUX.2-klein-base-4B)
-- [black-forest-labs/FLUX.2-klein-base-9B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B) (FLUX.2-klein-base-9B)
-- [black-forest-labs/flux-3-image-klein-base](https://huggingface.co/black-forest-labs/flux-3-image-klein-base) (FLUX.3 Image Klein)
-- [ostris/Flex.1-alpha](https://huggingface.co/ostris/Flex.1-alpha) (Flex.1)
-- [ostris/Flex.2-preview](https://huggingface.co/ostris/Flex.2-preview) (Flex.2)
-- [lodestones/Chroma1-Base](https://huggingface.co/lodestones/Chroma1-Base) (Chroma)
-- [Alpha-VLLM/Lumina-Image-2.0](https://huggingface.co/Alpha-VLLM/Lumina-Image-2.0) (Lumina2)
-- [Qwen/Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) (Qwen-Image)
-- [Qwen/Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) (Qwen-Image-2512)
-- [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (Qwen-Image-2.1)
-- [Qwen/Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) (Qwen-Image-2.1 Turbo)
-- [HiDream-ai/HiDream-I1-Full](https://huggingface.co/HiDream-ai/HiDream-I1-Full) (HiDream I1)
-- [OmniGen2/OmniGen2](https://huggingface.co/OmniGen2/OmniGen2) (OmniGen2)
-- [Tongyi-MAI/Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) (Z-Image Turbo)
-- [Tongyi-MAI/Z-Image](https://huggingface.co/Tongyi-MAI/Z-Image) (Z-Image)
-- [ostris/Z-Image-De-Turbo](https://huggingface.co/ostris/Z-Image-De-Turbo) (Z-Image De-Turbo)
-- [zhen-nan/L2P](https://huggingface.co/zhen-nan/L2P) (Z-Image L2P)
-- [stabilityai/stable-diffusion-xl-base-1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) (SDXL)
-- [stable-diffusion-v1-5/stable-diffusion-v1-5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) (SD 1.5)
-- [baidu/ERNIE-Image](https://huggingface.co/baidu/ERNIE-Image) (ERNIE-Image)
-- [NucleusAI/Nucleus-Image](https://huggingface.co/NucleusAI/Nucleus-Image) (Nucleus-Image)
-- [Boogu/Boogu-Image-0.1-Base](https://huggingface.co/Boogu/Boogu-Image-0.1-Base) (Boogu Image 0.1)
-- [HiDream-ai/HiDream-O1-Image](https://huggingface.co/HiDream-ai/HiDream-O1-Image) (HiDream O1)
-- [ideogram-ai/ideogram-4-fp8](https://huggingface.co/ideogram-ai/ideogram-4-fp8) (Ideogram 4 FP8)
-- [Photoroom/prxpixel-t2i](https://huggingface.co/Photoroom/prxpixel-t2i) (PRXPixel)
-- [speridlabs/iris-3b](https://huggingface.co/speridlabs/iris-3b) (Iris-3B)
-- [circlestone-labs/Anima-Base-v1.0-Diffusers](https://huggingface.co/circlestone-labs/Anima-Base-v1.0-Diffusers) (Anima)
-- [krea/Krea-2-Raw](https://huggingface.co/krea/Krea-2-Raw) (Krea 2)
-- [krea/Krea-2-Turbo](https://huggingface.co/krea/Krea-2-Turbo) (Krea 2 Turbo)
-- [inclusionAI/Ming-Image-0.1-Design](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design) (Ming-Image 0.1 Design)
-- [microsoft/Mage-Flow-Base](https://huggingface.co/microsoft/Mage-Flow-Base) (Mage-Flow)
-- [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) (MOSS-Image SFT)
-- [OpenMOSS-Team/MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) (MOSS-Image Base)
-- [briaai/Fibo-2.0-dev](https://huggingface.co/briaai/Fibo-2.0-dev) (Fibo 2.0 Dev)
-
-### Instruction / Edit
-- [black-forest-labs/FLUX.1-Kontext-dev](https://huggingface.co/black-forest-labs/FLUX.1-Kontext-dev) (FLUX.1-Kontext-dev)
-- [Qwen/Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit) (Qwen-Image-Edit)
-- [Qwen/Qwen-Image-Edit-2509](https://huggingface.co/Qwen/Qwen-Image-Edit-2509) (Qwen-Image-Edit-2509)
-- [Qwen/Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) (Qwen-Image-Edit-2511)
-- [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (Qwen-Image-2.1) - one model for both; it edits when your dataset has control images
-- [Qwen/Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) (Qwen-Image-2.1 Turbo) - same, with the 8-step turbo weights
-- [HiDream-ai/HiDream-E1-1](https://huggingface.co/HiDream-ai/HiDream-E1-1) (HiDream E1)
-- [Boogu/Boogu-Image-0.1-Edit](https://huggingface.co/Boogu/Boogu-Image-0.1-Edit) (Boogu Image Edit)
-- [krea/Krea-2-Raw](https://huggingface.co/krea/Krea-2-Raw) (Krea 2 Edit Training)
-- [krea/Krea-2-Turbo](https://huggingface.co/krea/Krea-2-Turbo) (Krea 2 Turbo Edit Training)
-- [microsoft/Mage-Flow-Edit-Base](https://huggingface.co/microsoft/Mage-Flow-Edit-Base) (Mage-Flow Edit)
-- [PrunaAI/P-H3-Image](https://huggingface.co/PrunaAI/P-H3-Image) (P-H3-Image) - text-to-image and editing with up to 8 reference images; it edits when your dataset has control images
-- [MiniMaxAI/MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) (MiniMax-H3-Image) - text-to-image and editing with reference images; it edits when your dataset has control images
-
-### Video
-- [Wan-AI/Wan2.1-T2V-1.3B-Diffusers](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers) (Wan 2.1 1.3B)
-- [Wan-AI/Wan2.1-I2V-14B-480P-Diffusers](https://huggingface.co/Wan-AI/Wan2.1-I2V-14B-480P-Diffusers) (Wan 2.1 I2V 14B-480P)
-- [Wan-AI/Wan2.1-I2V-14B-720P-Diffusers](https://huggingface.co/Wan-AI/Wan2.1-I2V-14B-720P-Diffusers) (Wan 2.1 I2V 14B-720P)
-- [Wan-AI/Wan2.1-T2V-14B-Diffusers](https://huggingface.co/Wan-AI/Wan2.1-T2V-14B-Diffusers) (Wan 2.1 14B)
-- [Wan-AI/Wan2.2-T2V-A14B-Diffusers](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) (Wan 2.2 14B)
-- [Wan-AI/Wan2.2-I2V-A14B-Diffusers](https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B-Diffusers) (Wan 2.2 I2V 14B)
-- [Wan-AI/Wan2.2-TI2V-5B-Diffusers](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) (Wan 2.2 TI2V 5B)
-- [Lightricks/LTX-2](https://huggingface.co/Lightricks/LTX-2) (LTX-2)
-- [Lightricks/LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3) (LTX-2.3)
-- [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (LTX-2.5)
-- [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (MiniMaxAI/MiniMax-H3)
-- [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (MiniMax-H3 Ref2V) - reference image to video
-
-### Audio
-- [ACE-Step/Ace-Step1.5](https://huggingface.co/ACE-Step/Ace-Step1.5) (Ace Step 1.5)
-- [ACE-Step/acestep-v15-xl-base](https://huggingface.co/ACE-Step/acestep-v15-xl-base) (Ace Step 1.5 XL)
-- [m-a-p/YuE2-3B](https://huggingface.co/m-a-p/YuE2-3B) (YuE2) - the official audio-to-token encoder is unreleased; training uses the community tokenizer by Kytra ([@sin_ceriously](https://x.com/sin_ceriously)), [Mothersuperior/yue2-mothersuperior-realaudio-tokenizer-v4](https://huggingface.co/Mothersuperior/yue2-mothersuperior-realaudio-tokenizer-v4).
-
-### LLM
-- [Qwen/Qwen2.5-Omni-7B](https://huggingface.co/Qwen/Qwen2.5-Omni-7B) (Qwen2.5-Omni)
-
-### Experimental
-- [lodestones/Zeta-Chroma](https://huggingface.co/lodestones/Zeta-Chroma) (Zeta Chroma)
-
-## Installation
-
-### Install with the AI Toolkit Manager (experimental)
-
-The recommended way to install and run AI Toolkit is with the **AI Toolkit
-Manager**, built into this repo. The manager detects your hardware and sets up
-the right PyTorch build, creates the python environment, and grabs local copies
-of Node.js and FFmpeg — everything stays inside the ai-toolkit folder, nothing
-is installed system-wide. On every launch the manager checks for updates and
-applies them (your local changes are never overwritten — if you have modified
-files, the update is skipped with a warning), then starts the UI at
-`http://localhost:8675`.
-
-The manager is still **experimental** — please let me know if you have any
-issues with it. The manual instructions below still work if you prefer them
-or run into problems.
-
-The only requirement is **git** (on Windows the manager can even fetch a
-portable git for updates, but you need one installed to clone the repo first).
-
-```bash
-git clone https://github.com/ostris/ai-toolkit.git
-cd ai-toolkit
-```
-
-Then start the manager with the script for your platform:
-
-Linux (x86_64 and ARM64, including DGX Spark / DGX OS):
-```bash
-chmod +x run_linux.sh
-./run_linux.sh
-```
-
-MacOS (Apple Silicon, experimental):
-```bash
-chmod +x run_mac.zsh
-./run_mac.zsh
-```
-
-Windows: double-click `run_windows.bat` (or run it from a terminal).
-
-You can also use the manager directly from a terminal (handy on headless
-servers):
-
-```bash
-python3 -m manager install   # first-time setup
-python3 -m manager update    # pull updates + sync dependencies
-python3 -m manager launch    # start the UI
-python3 -m manager doctor    # diagnose problems
-```
-
-### Manual installation
-
-Requirements:
-- python >=3.10 (3.12 recommended)
-- Nvidia GPU with enough ram to do what you need
-- python venv
-- git
-
-
-Linux:
-```bash
-git clone https://github.com/ostris/ai-toolkit.git
-cd ai-toolkit
-python3 -m venv venv
-source venv/bin/activate
-# install torch first
-pip3 install --no-cache-dir torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
-pip3 install -r requirements.txt
-```
-
-These steps also work on ARM64 Linux, including DGX Spark / DGX OS.
-
-
-Windows:
-
-If you are having issues with Windows. I recommend using the easy install script at [https://github.com/Tavris1/AI-Toolkit-Easy-Install](https://github.com/Tavris1/AI-Toolkit-Easy-Install)
-
-```bash
-git clone https://github.com/ostris/ai-toolkit.git
-cd ai-toolkit
-python -m venv venv
-.\venv\Scripts\activate
-pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
-pip install -r requirements.txt
-```
-
-
-# AI Toolkit UI
-
-<img src="https://ostris.com/wp-content/uploads/2025/02/toolkit-ui.jpg" alt="AI Toolkit UI" width="100%">
-
-The AI Toolkit UI is a web interface for the AI Toolkit. It allows you to easily start, stop, and monitor jobs. It also allows you to easily train models with a few clicks. It also allows you to set a token for the UI to prevent unauthorized access so it is mostly safe to run on an exposed server.
-
-## Running the UI
-
-Requirements:
-- Node.js > 20
-
-The UI does not need to be kept running for the jobs to run. It is only needed to start/stop/monitor jobs. The commands below
-will install / update the UI and it's dependencies and start the UI. 
-
-```bash
-cd ui
-npm run build_and_start
-```
-
-You can now access the UI at `http://localhost:8675` or `http://<your-ip>:8675` if you are running it on a server.
-
-## Securing the UI
-
-If you are hosting the UI on a cloud provider or any network that is not secure, I highly recommend securing it with an auth token. 
-You can do this by setting the environment variable `AI_TOOLKIT_AUTH` to super secure password. This token will be required to access
-the UI. You can set this when starting the UI like so:
-
-```bash
-# Linux
-AI_TOOLKIT_AUTH=super_secure_password npm run build_and_start
-
-# Windows
-set AI_TOOLKIT_AUTH=super_secure_password && npm run build_and_start
-
-# Windows Powershell
-$env:AI_TOOLKIT_AUTH="super_secure_password"; npm run build_and_start
-```
-
-### Training
-1. Copy the example config file located at `config/examples/train_lora_flux_24gb.yaml` (`config/examples/train_lora_flux_schnell_24gb.yaml` for schnell) to the `config` folder and rename it to `whatever_you_want.yml`
-2. Edit the file following the comments in the file
-3. Run the file like so `python run.py config/whatever_you_want.yml`
-
-A folder with the name and the training folder from the config file will be created when you start. It will have all 
-checkpoints and images in it. You can stop the training at any time using ctrl+c and when you resume, it will pick back up
-from the last checkpoint.
-
-IMPORTANT. If you press crtl+c while it is saving, it will likely corrupt that checkpoint. So wait until it is done saving
-
-### Need help?
-
-Please do not open a bug report unless it is a bug in the code. You are welcome to [Join my Discord](https://discord.gg/VXmU2f5WEU)
-and ask for help there. However, please refrain from PMing me directly with general question or support. Ask in the discord
-and I will answer when I can.
-
-## Ostris Cloud
-
-You can use many cloud providers to rent GPUs. If you want to help support this project in the largest way possible, please consider using [Ostris Cloud](https://cloud.ostris.com). Ostris Cloud is owned and operated by me, Ostris, and every dollar earned goes directly back into funding the development of this project.
-
-<a href="https://cloud.ostris.com" target="_blank"><img src="https://cloud.ostris.com/api/og" alt="Ostris Cloud" style="max-width:100%;width:600px;height:auto;"></a>
-
-
-## Training in RunPod
-If you would like to use Runpod, but have not signed up yet, please consider using [my Runpod affiliate link](https://runpod.io?ref=h0y9jyr2) to help support this project.
-
-
-I maintain an official Runpod Pod template here which can be accessed [here](https://console.runpod.io/deploy?template=0fqzfjy6f3&ref=h0y9jyr2).
-
-I have also created a short video showing how to get started using AI Toolkit with Runpod [here](https://youtu.be/HBNeS-F6Zz8).
-
-## Training in Modal
-
-### 1. Setup
-#### ai-toolkit:
-```
-git clone https://github.com/ostris/ai-toolkit.git
-cd ai-toolkit
-git submodule update --init --recursive
-python -m venv venv
-source venv/bin/activate
-pip install torch
-pip install -r requirements.txt
-pip install --upgrade accelerate transformers diffusers huggingface_hub #Optional, run it if you run into issues
-```
-#### Modal:
-- Run `pip install modal` to install the modal Python package.
-- Run `modal setup` to authenticate (if this doesn’t work, try `python -m modal setup`).
-
-#### Hugging Face:
-- Get a READ token from [here](https://huggingface.co/settings/tokens) and request access to Flux.1-dev model from [here](https://huggingface.co/black-forest-labs/FLUX.1-dev).
-- Run `huggingface-cli login` and paste your token.
-
-### 2. Upload your dataset
-- Drag and drop your dataset folder containing the .jpg, .jpeg, or .png images and .txt files in `ai-toolkit`.
-
-### 3. Configs
-- Copy an example config file located at ```config/examples/modal``` to the `config` folder and rename it to ```whatever_you_want.yml```.
-- Edit the config following the comments in the file, **<ins>be careful and follow the example `/root/ai-toolkit` paths</ins>**.
-
-### 4. Edit run_modal.py
-- Set your entire local `ai-toolkit` path at `code_mount = modal.Mount.from_local_dir` like:
-  
-   ```
-   code_mount = modal.Mount.from_local_dir("/Users/username/ai-toolkit", remote_path="/root/ai-toolkit")
-   ```
-- Choose a `GPU` and `Timeout` in `@app.function` _(default is A100 40GB and 2 hour timeout)_.
-
-### 5. Training
-- Run the config file in your terminal: `modal run run_modal.py --config-file-list-str=/root/ai-toolkit/config/whatever_you_want.yml`.
-- You can monitor your training in your local terminal, or on [modal.com](https://modal.com/).
-- Models, samples and optimizer will be stored in `Storage > flux-lora-models`.
-
-### 6. Saving the model
-- Check contents of the volume by running `modal volume ls flux-lora-models`. 
-- Download the content by running `modal volume get flux-lora-models your-model-name`.
-- Example: `modal volume get flux-lora-models my_first_flux_lora_v1`.
-
-### Screenshot from Modal
-
-<img width="1728" alt="Modal Traning Screenshot" src="https://github.com/user-attachments/assets/7497eb38-0090-49d6-8ad9-9c8ea7b5388b">
+# AI Toolkit — Multi-Concept Disentangled LoRA Fork
+
+An experimental research fork of [ostris/ai-toolkit](https://github.com/ostris/ai-toolkit) (MIT License) focused on training **multi-concept disentangled LoRAs**—holding multiple distinct characters, styles, objects, or physiological traits inside a single LoRA without concept bleed or parent-class collapse.
+
+> [!NOTE]
+> **Status: Phase 0 (Planning & Documentation)**
+> The experimental features described below are currently specified in [`TODO.md`](./TODO.md) and [`AGENTS.md`](./AGENTS.md) and are **not yet implemented** in code. Upstream AI Toolkit behavior remains intact.
+>
+> For upstream installation, full model support lists, and standard training documentation, see [`UPSTREAM_README.md`](./UPSTREAM_README.md).
 
 ---
 
-## Dataset Preparation
+## Why This Fork Exists
 
-Datasets generally need to be a folder containing images and associated text files. Currently, the only supported
-formats are jpg, jpeg, and png. Webp currently has issues. The text files should be named the same as the images
-but with a `.txt` extension. For example `image2.jpg` and `image2.txt`. The text file should contain only the caption.
-You can add the word `[trigger]` in the caption file and if you have `trigger_word` in your config, it will be automatically
-replaced. 
+Standard LoRA training struggles when you want a single adapter to hold **multiple distinct concepts** that share a parent category—such as two women (`alice_tok` and `beth_tok`) on a high-capacity model like **Qwen-Image-2.1**, two closely related art styles, distinct objects, or fine physiological variations:
 
-Images are never upscaled but they are downscaled and placed in buckets for batching. **You do not need to crop/resize your images**.
-The loader will automatically resize them and can handle varying aspect ratios. 
+1. **Overfitting on static batches:** Mixed batches dilute or average gradients across concepts, while training on one dataset alone overfits quickly.
+2. **Global trigger word bottleneck:** Upstream Differential Output Preservation (DOP) centers on a single global `trigger_word` and a single shared class string, making per-dataset differentiation awkward—especially via the Web UI where each dataset primarily exposes `default_caption`.
+3. **Positive class anchor without negative separation:** Standard DOP lets you say *"Alice is a woman"*, preserving the base `"woman"` prior. It does not let you say *"Alice is a woman, and Alice is NOT Beth"*.
 
+This fork introduces three tightly coupled experimental modifications (architecture-agnostic across `SDTrainer` models, with **Qwen-Image-2.1 Base & Turbo** as the first-class cloud-compute target).
 
-## Training Specific Layers
+---
 
-To train specific layers with LoRA, you can use the `only_if_contains` network kwargs. For instance, if you want to train only the 2 layers
-used by The Last Ben, [mentioned in this post](https://x.com/__TheBen/status/1829554120270987740), you can adjust your
-network kwargs like so:
+## Planned Experimental Features
+
+### 1. Loss-Triggered Dataset Rotation (`dataset_rotation`) — *Planned*
+
+Monitors the rolling average of the dataset's reconstruction loss (`loss/normal` when preservation is active, excluding regularization and OOM-skipped steps). When the rolling average declines past a configured relative drop or absolute threshold, training seamlessly rotates to another small sample group or shard—**inside the same job, optimizer, LR scheduler, EMA, step counter, and output directory**:
+
+- **Explicit multi-dataset groups & auto-sharding:** Rotate across separate concept folders (`rotation_group`) or automatically shard a larger folder (`shard_size` / `num_shards`) into small subsets with valid aspect-ratio buckets.
+- **Interleaved ping-pong scheduling (`A1 -> B1 -> A2 -> B2`):** Alternates across concepts as soon as the model starts getting comfortable with any one subset.
+- **Multi-resolution preservation:** Groups are stamped in `preprocess_dataset_raw_config()` *before* resolution expansion so `[512, 768, 1024]` splits stay together in one logical group.
+- **Guardrails & checkpoint resume:** Supports `warmup_steps`, `min_steps_per_group`, `max_steps_per_group`, and persists rotation state in `training_info` metadata.
+
+### 2. Per-Dataset Concept Tokens & DOP Migration — *Planned*
+
+Migrates DOP off requiring a single global `trigger_word` so multi-concept datasets work cleanly in both YAML and the Web UI (`ui/`):
+
+- **Automatic token resolution per dataset:**
+  1. `dataset.trigger_word` *(explicit per-dataset trigger)*
+  2. `dataset.default_caption` *(fallback when no trigger word is set)*
+  3. Global `trigger_word` *(backwards-compatible default)*
+- **Per-dataset class override:** Optional `dataset.diff_output_preservation_class` (falling back to global `train.diff_output_preservation_class`), enabling both same-class pairs (Alice = `"woman"`, Beth = `"woman"`) and mixed-class pairs (Alice = `"woman"`, Bob = `"man"`).
+
+### 3. Multi-Concept Inverse DOP (`inverse_dop`) — *Planned*
+
+Teaches the LoRA *"this is token $T$, it belongs to class $C$, and it is NOT token $N$"* using **bounded, numerically stable** residual separation rather than raw negative MSE (which diverges to $-\infty$):
+
+- **Auto-peer exclusion (`inverse_dop_auto_peers: true`):** Any sample from Dataset A automatically treats Dataset B's resolved token (and vice versa across $K$ datasets) as a negative peer, alongside optional explicit `inverse_dop_tokens`.
+- **Class-subtracted identity residuals:** Reuses standard DOP's frozen base prior $\hat{\epsilon}_{\text{base}}(p(C))$ to isolate pure concept deltas so shared lighting, pose, and composition are left untouched:
+  $$d_T(\theta) = \hat{\epsilon}_\theta(z_t, t, p(T)) - \hat{\epsilon}_{\text{base}}(z_t, t, p(C))$$
+  $$d_N = \text{sg}\Big(\hat{\epsilon}_{\text{peer}}(z_t, t, p(N)) - \hat{\epsilon}_{\text{base}}(z_t, t, p(C))\Big)$$
+- **Teacher sources:** Supports `ema` (via `ema.average_parameters()`), `rotation_snapshot` (lightweight CPU LoRA checkpoint taken at dataset switches), `lora` (current detached LoRA weights), or `base` (for negative concepts already known to the base model, e.g., `"cartoon"` or `"3d render"`).
+- **Three bounded loss formulations:**
+  - `orthogonal_delta` *(default for multi-concept)*: penalizes positive cosine similarity between $d_T(\theta)$ and $d_N$ above margin $m$.
+  - `negative_guidance_target`: convex MSE against $\text{stopgrad}(\epsilon^* - \eta \cdot d_N)$.
+  - `margin_repulsion`: bounded hinge loss pushing $\|d_T(\theta) - d_N\|_2$ past margin $m$.
+- **Cold-start & anti-bleed safeguards:** Norm-gated cold start (`inverse_dop_min_delta_norm` / `inverse_dop_start_step`) prevents repelling against unlearned random noise on step 0, and optional `inverse_dop_preserve_negative` anchors peer tokens against catastrophic forgetting during rotated runs.
+- **Qwen-Image-2.1 ready:** Disk-caches peer-substituted `AdvancedPromptEmbeds` under `cache_text_embeddings: true` so the VLM text encoder stays out of VRAM during training, and works with both `qwen_image_2` and `qwen_image_2:turbo`.
+
+---
+
+## Draft Target YAML Example (Schema Under Development)
+
+> [!WARNING]
+> **Target schema only — not yet runnable until Phases 1–2 in [`TODO.md`](./TODO.md) are completed.**
 
 ```yaml
+---
+job: extension
+config:
+  name: "qwen21_multichar_exp_v1"
+  process:
+    - type: "sd_trainer"
+      training_folder: "output"
+      device: cuda:0
       network:
         type: "lora"
-        linear: 128
-        linear_alpha: 128
-        network_kwargs:
-          only_if_contains:
-            - "transformer.single_transformer_blocks.7.proj_out"
-            - "transformer.single_transformer_blocks.20.proj_out"
+        linear: 32
+        linear_alpha: 32
+      save:
+        dtype: bf16
+        save_every: 250
+        max_step_saves_to_keep: 6
+      datasets:
+        - folder_path: "/datasets/alice"
+          trigger_word: "alice_tok"          # or omit and rely on default_caption
+          default_caption: "alice_tok, woman"
+          diff_output_preservation_class: "woman"
+          rotation_group: "alice"
+          shard_size: 8                      # optional auto-sharding within concept
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          cache_latents_to_disk: true
+          resolution: [512, 768, 1024]
+        - folder_path: "/datasets/beth"
+          trigger_word: "beth_tok"
+          default_caption: "beth_tok, woman"
+          diff_output_preservation_class: "woman"
+          rotation_group: "beth"
+          shard_size: 8
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          cache_latents_to_disk: true
+          resolution: [512, 768, 1024]
+      train:
+        batch_size: 1
+        steps: 3000
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        cache_text_embeddings: true          # required for Qwen-Image-2.1 VRAM efficiency
+        noise_scheduler: "flowmatch"
+        timestep_type: "shift"
+        optimizer: "adamw8bit"
+        lr: 1e-4
+        dtype: bf16
+        ema_config:
+          use_ema: true
+          ema_decay: 0.99
+
+        # Standard DOP ("X is a woman")
+        diff_output_preservation: true
+        diff_output_preservation_multiplier: 1.0
+        diff_output_preservation_class: "woman"
+
+        # Phase 1: Loss-triggered dataset rotation
+        dataset_rotation:
+          enabled: true
+          trigger_mode: "relative_drop"      # relative_drop | absolute_threshold
+          loss_averaging: "ema"              # sma | ema
+          window_size: 20
+          warmup_steps: 25
+          decline_threshold: 0.15            # switch when rolling loss drops 15% vs warmup baseline
+          min_steps_per_group: 40
+          max_steps_per_group: 200
+          rotation_order: "interleaved"      # A1 -> B1 -> A2 -> B2
+
+        # Phase 2: Inverse DOP ("X is NOT Y")
+        inverse_dop: true
+        inverse_dop_auto_peers: true         # automatically exclude other datasets' tokens
+        inverse_dop_teacher_source: "ema"    # ema | rotation_snapshot | lora | base
+        inverse_dop_mode: "orthogonal_delta" # orthogonal_delta | negative_guidance_target | margin_repulsion
+        inverse_dop_multiplier: 0.5
+        inverse_dop_margin: 0.0
+        inverse_dop_min_delta_norm: 0.05
+        inverse_dop_preserve_negative: true
+        inverse_dop_preserve_multiplier: 0.5
+        inverse_dop_preserve_prob: 0.5
+      model:
+        name_or_path: "Comfy-Org/Qwen-Image-2.1"
+        arch: "qwen_image_2"
+        quantize: true
+        qtype: "convrot8"
+        quantize_te: true
+        qtype_te: "convrot8"
+        low_vram: true
+      sample:
+        sampler: "flowmatch"
+        sample_every: 250
+        sample_start_step: 0
+        width: 1024
+        height: 1024
+        guidance_scale: 3.0
+        sample_steps: 25
+        prompts:
+          - "alice_tok standing in a sunlit cafe, portrait"
+          - "beth_tok standing in a sunlit cafe, portrait"
+          - "a woman standing in a sunlit cafe, portrait"
+          - "alice_tok standing next to beth_tok in a sunlit cafe"
+          - "alice_tok standing next to a woman in a sunlit cafe"
+        neg: ""
+        seed: 42
+meta:
+  name: "[name]"
+  version: "1.0"
 ```
 
-The naming conventions of the layers are in diffusers format, so checking the state dict of a model will reveal 
-the suffix of the name of the layers you want to train. You can also use this method to only train specific groups of weights.
-For instance to only train the `single_transformer` for FLUX.1, you can use the following:
+---
 
-```yaml
-      network:
-        type: "lora"
-        linear: 128
-        linear_alpha: 128
-        network_kwargs:
-          only_if_contains:
-            - "transformer.single_transformer_blocks."
+## Project Documents
+
+- [`TODO.md`](./TODO.md) — Phased implementation checklist, unit-test plan, and cloud-compute ablation matrix.
+- [`AGENTS.md`](./AGENTS.md) — Architecture map, engineering invariants, git workflow, and testing conventions for contributors and coding agents.
+- [`UPSTREAM_README.md`](./UPSTREAM_README.md) — Original Ostris AI Toolkit documentation (installation, models, Docker, UI, tutorials).
+
+---
+
+## Syncing with Upstream
+
+Keep `main` mirroring `upstream/main` and do all fork work on feature branches (such as `exp/adaptive-datasets-and-inverse-dop`):
+
+```bash
+git fetch upstream
+git checkout main
+git merge --ff-only upstream/main
+git push origin main
+
+git checkout exp/adaptive-datasets-and-inverse-dop
+git merge main
 ```
 
-You can also exclude layers by their names by using `ignore_if_contains` network kwarg. So to exclude all the single transformer blocks,
+---
 
+## Credits & License
 
-```yaml
-      network:
-        type: "lora"
-        linear: 128
-        linear_alpha: 128
-        network_kwargs:
-          ignore_if_contains:
-            - "transformer.single_transformer_blocks."
-```
-
-`ignore_if_contains` takes priority over `only_if_contains`. So if a weight is covered by both,
-if will be ignored.
-
-## LoKr Training
-
-To learn more about LoKr, read more about it at [KohakuBlueleaf/LyCORIS](https://github.com/KohakuBlueleaf/LyCORIS/blob/main/docs/Guidelines.md). To train a LoKr model, you can adjust the network type in the config file like so:
-
-```yaml
-      network:
-        type: "lokr"
-        lokr_full_rank: true
-        lokr_factor: 8
-```
-
-Everything else should work the same including layer targeting.
-
-
-## Support My Work
-
-If you enjoy my projects or use them commercially, please consider sponsoring me. Every bit helps! 💖
-
-<a href="https://ostris.com/support" target="_blank"><img src="https://ostris.com/wp-content/uploads/2025/05/support-banner2.png" alt="Support my work" style="max-width:100%;height:auto;"></a>
-
-### Current Sponsors
-
-All of these people / organizations are the ones who selflessly make this project possible. Thank you!!
-
-<a href="https://ostris.com/support"><img src="https://ostris.com/sponsors.svg" alt="Sponsors" style="width:100%;height:auto;"></a>
+Built on [ostris/ai-toolkit](https://github.com/ostris/ai-toolkit) by Ostris, licensed under the [MIT License](./LICENSE).
