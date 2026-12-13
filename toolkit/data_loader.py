@@ -756,9 +756,17 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         # when an image fails to load we have to swap in a different one. With buckets the
         # replacement must come from the same bucket so the collated shapes still match.
         if self.dataset_config.buckets:
+            pos_to_shard = getattr(self, 'pos_to_shard', None)
+            target_shard = pos_to_shard[index] if (pos_to_shard and index < len(pos_to_shard)) else None
             for bucket in self.buckets.values():
                 if index in bucket.file_list_idx:
                     candidates = [i for i in bucket.file_list_idx if i != index]
+                    if target_shard is not None:
+                        shard_candidates = [
+                            i for i in candidates if i < len(pos_to_shard) and pos_to_shard[i] == target_shard
+                        ]
+                        if shard_candidates:
+                            return random.choice(shard_candidates)
                     if candidates:
                         return random.choice(candidates)
                     break
@@ -789,10 +797,21 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             idx_list = self.batch_indices[item]
             n_threads = min(self.dataset_config.batch_load_threads, len(idx_list))
             if n_threads <= 1:
-                return [self._get_single_item(idx) for idx in idx_list]
-            if self._batch_pool is None or self._batch_pool._max_workers != n_threads:
-                self._batch_pool = ThreadPoolExecutor(max_workers=n_threads)
-            return list(self._batch_pool.map(self._get_single_item, idx_list))
+                items = [self._get_single_item(idx) for idx in idx_list]
+            else:
+                if self._batch_pool is None or self._batch_pool._max_workers != n_threads:
+                    self._batch_pool = ThreadPoolExecutor(max_workers=n_threads)
+                items = list(self._batch_pool.map(self._get_single_item, idx_list))
+            rotation_cfg = getattr(self.dataset_config, 'rotation', None)
+            if rotation_cfg is not None and rotation_cfg.enabled and getattr(self, 'batch_shard_ids', None):
+                shard_id = self.batch_shard_ids[item]
+                rot_id = self.dataset_config.rotation_dataset_id
+                num_shards = getattr(self, 'num_rotation_shards', 1)
+                for fi in items:
+                    fi.shard_id = shard_id
+                    fi.rotation_dataset_id = rot_id
+                    fi.num_rotation_shards = num_shards
+            return items
         else:
             # Dataloader is batching
             return self._get_single_item(item)
@@ -820,14 +839,25 @@ def get_dataloader_from_datasets(
 
     dataset_config_list = []
     # preprocess them all
-    for dataset_option in dataset_options:
-        if isinstance(dataset_option, DatasetConfig):
-            dataset_config_list.append(dataset_option)
-        else:
-            # preprocess raw data
-            split_configs = preprocess_dataset_raw_config([dataset_option])
-            for x in split_configs:
-                dataset_config_list.append(DatasetConfig(**x))
+    if all(not isinstance(dataset_option, DatasetConfig) for dataset_option in dataset_options):
+        split_configs = preprocess_dataset_raw_config(list(dataset_options))
+        for x in split_configs:
+            dataset_config_list.append(DatasetConfig(**x))
+    else:
+        for idx, dataset_option in enumerate(dataset_options):
+            if isinstance(dataset_option, DatasetConfig):
+                if dataset_option.rotation_dataset_id is None:
+                    dataset_option.rotation_dataset_id = f"dataset_{idx}"
+                if dataset_option.rotation_label is None:
+                    dataset_option.rotation_label = dataset_option.rotation_dataset_id
+                dataset_config_list.append(dataset_option)
+            else:
+                opt_copy = dataset_option.copy()
+                if not any(opt_copy.get(k) for k in ('rotation_dataset_id', 'rotation_group', 'rotation_id', 'name')):
+                    opt_copy['rotation_dataset_id'] = f"dataset_{idx}"
+                split_configs = preprocess_dataset_raw_config([opt_copy])
+                for x in split_configs:
+                    dataset_config_list.append(DatasetConfig(**x))
 
     for config in dataset_config_list:
         if config.type != 'image':
@@ -898,7 +928,37 @@ def get_dataloader_from_datasets(
     if torch.cuda.is_available() and dataset_config_list[0].pin_memory:
         dataloader_kwargs['pin_memory'] = True
 
-    if has_buckets:
+    has_rotation = any(
+        getattr(ds.dataset_config, 'rotation', None) is not None and ds.dataset_config.rotation.enabled
+        for ds in datasets
+    )
+
+    if has_rotation:
+        if pool_datasets:
+            raise ValueError("Independent dataset rotation currently requires pool_datasets=False")
+        if not has_buckets:
+            raise ValueError("Independent dataset rotation currently requires buckets=True")
+        for dataset in datasets:
+            if not dataset.dataset_config.buckets:
+                raise ValueError(
+                    f"Independent dataset rotation currently requires buckets=True on dataset '{dataset.dataset_config.rotation_dataset_id}'"
+                )
+            if dataset.dataset_config.is_reg and dataset.dataset_config.rotation.enabled:
+                raise ValueError("Independent dataset rotation is not supported on regularization datasets")
+
+        from toolkit.dataset_rotation import build_rotation_controller_and_sampler
+        controller, rotation_sampler = build_rotation_controller_and_sampler(datasets, concatenated_dataset)
+        data_loader = DataLoader(
+            concatenated_dataset,
+            batch_size=None,  # we batch in the datasets for now
+            drop_last=False,
+            sampler=rotation_sampler,
+            collate_fn=dto_collation,  # Use the custom collate function
+            **dataloader_kwargs
+        )
+        data_loader.rotation_controller = controller
+        data_loader.rotation_sampler = rotation_sampler
+    elif has_buckets:
         # make sure they all have buckets
         for dataset in datasets:
             assert dataset.dataset_config.buckets, f"buckets not found on dataset {dataset.dataset_config.folder_path}, you either need all buckets or none"

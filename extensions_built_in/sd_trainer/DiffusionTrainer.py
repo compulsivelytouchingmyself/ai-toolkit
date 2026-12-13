@@ -240,6 +240,66 @@ class DiffusionTrainer(SDTrainer):
             if self.progress_bar is not None:
                 self.progress_bar.unpause()
 
+    def _has_job_column(self, column: str) -> bool:
+        if not self.is_ui_trainer:
+            return False
+        cache = getattr(self, '_job_columns_cache', None)
+        if cache is None:
+            def _fetch_columns():
+                with self._db_connect() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("PRAGMA table_info(Job)")
+                    return {row[1] for row in cursor.fetchall()}
+            try:
+                cache = self._retry_db_operation(_fetch_columns)
+            except Exception:
+                cache = set()
+            self._job_columns_cache = cache
+        return column in cache
+
+    def publish_rotation_state(self):
+        if not (self.accelerator.is_main_process and self.is_ui_trainer):
+            return
+        controller = getattr(self, 'dataset_rotation_controller', None)
+        if controller is None or not self._has_job_column('rotation_state'):
+            return
+        self.update_db_key('rotation_state', controller.to_ui_state_json())
+
+    def should_rotate_dataset(self) -> Optional[str]:
+        if not self.is_ui_trainer or not self._has_job_column('rotate_dataset_now'):
+            return None
+        def _check_rotate():
+            with self._db_connect() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT rotate_dataset_now FROM Job WHERE id = ?", (self.job_id,))
+                row = cursor.fetchone()
+                if row is None or row[0] is None:
+                    return None
+                val = str(row[0]).strip()
+                return val if val else None
+
+        return self._retry_db_operation(_check_rotate)
+
+    def maybe_rotate_dataset(self):
+        if not self.is_ui_trainer:
+            return
+        if getattr(self, 'dataset_rotation_controller', None) is None:
+            return
+        if self.is_grad_accumulation_step:
+            return
+        req = self.should_rotate_dataset()
+        if req:
+            self.update_db_key('rotate_dataset_now', '')
+            if self.progress_bar is not None:
+                self.progress_bar.pause()
+            self.rotate_dataset(target=req, reason='ui_manual')
+            if self.progress_bar is not None:
+                self.progress_bar.unpause()
+        if getattr(self, '_rotation_ui_dirty', False):
+            self.publish_rotation_state()
+            self._rotation_ui_dirty = False
+
     async def _update_key(self, key, value):
         if not self.accelerator.is_main_process:
             return
@@ -386,6 +446,7 @@ class DiffusionTrainer(SDTrainer):
             self.maybe_stop()
             self.maybe_save()
             self.maybe_sample()
+            self.maybe_rotate_dataset()
 
     def hook_before_model_load(self):
         super().hook_before_model_load()
@@ -404,6 +465,8 @@ class DiffusionTrainer(SDTrainer):
         if self.is_ui_trainer:
             self.maybe_stop()
             self.update_step()
+            self.publish_rotation_state()
+            self._rotation_ui_dirty = False
             self.update_status("running", "Training")
             self.timer.add_after_print_hook(self.handle_timing_print_hook)
 

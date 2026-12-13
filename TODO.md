@@ -22,39 +22,39 @@ Implementation roadmap and control experiment tracker for extending [ostris/ai-t
 Prioritize a rock-solid, uninterrupted **data-plane** rotation mechanism before introducing automatic loss triggers or Inverse DOP. Initially scoped to **unpooled (`pool_datasets: false`), bucketed (`buckets: true`)** datasets.
 
 ### 1A. Config Schema & Precomputed Shard Manifests (Zero Cache Duplication)
-- [ ] Add `DatasetRotationConfig` in `toolkit/config_modules.py` (attachable per-dataset on `DatasetConfig`, with optional global defaults on `TrainConfig`):
+- [x] Add `DatasetRotationConfig` in `toolkit/config_modules.py` (attachable per-dataset on `DatasetConfig`, with optional global defaults on `TrainConfig`):
   - `enabled: bool = False`
   - `trigger_mode: Literal['manual', 'fixed_interval', 'plateau', 'slope', 'relative_drop', 'absolute_threshold'] = 'manual'`
   - `shard_size: Optional[int] = None` / `num_shards: Optional[int] = None` (plus `dataset.shard_size` / `dataset.num_shards` / `dataset.rotation_group` convenience aliases)
-- [ ] Stamp a deterministic logical `rotation_dataset_id` inside `preprocess_dataset_raw_config()` (`toolkit/config_modules.py:1116-1152`) **before** `resolution` expansion so multi-resolution splits (`[512, 768, 1024]`) of one logical dataset share shard assignment by source image path/stem.
-- [ ] Partition records into precomputed shard manifests during `AiToolkitDataset.setup_epoch()` (`epoch_num == 0`):
+- [x] Stamp a deterministic logical `rotation_dataset_id` inside `preprocess_dataset_raw_config()` (`toolkit/config_modules.py:1116-1152`) **before** `resolution` expansion so multi-resolution splits (`[512, 768, 1024]`) of one logical dataset share shard assignment by source image path/stem.
+- [x] Partition records into precomputed shard manifests during `AiToolkitDataset.setup_epoch()` (`epoch_num == 0`):
   - Keep `flip_x` / `flip_y` duplicates of the same source image in the same shard.
   - Perform **bucket-stratified sharding** (and warn if any bucket in a shard has `< batch_size` items, since `BucketsMixin.build_batch_indices()` pads short buckets by duplicating tail items).
   - Precompute per-shard `batch_indices`, concatenate into an **immutable** `AiToolkitDataset.batch_indices`, and store static `shard_batch_ranges` + `shard_ids` without duplicating cached latents, masks, or text embeddings on disk or in memory.
 
 ### 1B. Worker-Safe Main-Process Sampling & Unified Rotation Execution
-- [ ] Create `toolkit/dataset_rotation.py`:
-  - [ ] `RotationAwareSampler`: PyTorch `Sampler` operating over `ConcatDataset(datasets)` in the **main process**, yielding only batch indices belonging to each dataset's independently active shard.
+- [x] Create `toolkit/dataset_rotation.py`:
+  - [x] `RotationAwareSampler`: PyTorch `Sampler` operating over `ConcatDataset(datasets)` in the **main process**, yielding only batch indices belonging to each dataset's independently active shard.
     - Maintain **fixed virtual epoch cardinality / dataset sampling weights** per dataset regardless of individual shard size so rotating Dataset A does not skew Dataset B's sampling ratio or invalidate `ConcatDataset.cumulative_sizes`.
     - Keep `persistent_workers=True` intact across Linux/Windows/macOS (workers read the immutable `batch_indices` via IPC-supplied indices from the main-process sampler).
-  - [ ] Independent per-dataset `DatasetRotationState` & `DatasetRotationController` (`rotate_dataset(dataset_id)` / `rotate_all()`, `state_dict()` / `load_state_dict()`).
-- [ ] Stamp `(rotation_dataset_id, shard_id)` provenance metadata onto `FileItemDTO` / `DataLoaderBatchDTO` (`toolkit/data_transfer_object/data_loader.py`).
-- [ ] Handle prefetched worker queue items cleanly on shard switch (ignore or discard the 2–4 already-prefetched batches from the superseded `shard_id` rather than feeding stale-shard metrics into the new shard's tracker).
-- [ ] Implement unified `BaseSDTrainProcess.rotate_dataset(target: str | None = None)` in `jobs/process/BaseSDTrainProcess.py`:
+  - [x] Independent per-dataset `DatasetRotationState` & `DatasetRotationController` (`rotate_dataset(dataset_id)` / `rotate_all()`, `state_dict()` / `load_state_dict()`).
+- [x] Stamp `(rotation_dataset_id, shard_id)` provenance metadata onto `FileItemDTO` / `DataLoaderBatchDTO` (`toolkit/data_transfer_object/data_loader.py`).
+- [x] Handle prefetched worker queue items cleanly on shard switch (ignore or discard the 2–4 already-prefetched batches from the superseded `shard_id` rather than feeding stale-shard metrics into the new shard's tracker).
+- [x] Implement unified `BaseSDTrainProcess.rotate_dataset(target: str | None = None)` in `jobs/process/BaseSDTrainProcess.py`:
   - Invoked at a clean **post-optimizer-step boundary** (`not self.is_grad_accumulation_step`).
   - Resets only the rotated dataset's active shard index, local shard residency counter, and local loss baseline/history—leaving other datasets, GPU weights, quantization state, LoRA weights, optimizer/momentum, LR scheduler, EMA, `step_num`, output directory, and caches completely untouched.
   - Persists & restores per-dataset rotation state via `get_training_info()` / `load_training_state_from_metadata()`.
 
 ### 1C. Manual Runtime Command Plumbing (Gear Menu & CLI)
-- [ ] Extend `ui/prisma/schema.prisma` (`Job` model):
-  - Add `rotate_dataset_now String?` (e.g., `"all"` or JSON/id identifying `Dataset A` / `Dataset B`) and optional `rotation_state String?` (JSON snapshot of active shard per dataset for live UI display).
-- [ ] Add Next.js API route `ui/src/app/api/jobs/[jobID]/rotate_dataset/route.ts` and client helper `rotateDatasetNow(jobID, target)` in `ui/src/utils/jobs.ts`.
-- [ ] Extend the `<Cog>` gear menu in `ui/src/components/JobActionBar.tsx` with **`Rotate Dataset Next Step`** submenu/items (`Dataset A`, `Dataset B`, ..., `All Rotation-Enabled Datasets`).
-- [ ] Extend `DiffusionTrainer` (`extensions_built_in/sd_trainer/DiffusionTrainer.py`) with `should_rotate_dataset()` and `maybe_rotate_dataset()` inside `end_step_hook()` (with defensive SQLite column handling for un-migrated DBs), gated to execute only when `not self.is_grad_accumulation_step`.
-- [ ] Add an optional headless trigger mechanism (e.g., watching a `rotate_dataset.cmd` / `rotate_now` trigger file in the job folder) so CLI `run.py` cloud jobs can also trigger manual rotation cleanly without the Web UI.
+- [x] Extend `ui/prisma/schema.prisma` (`Job` model):
+  - Add `rotate_dataset_now String @default("")` (e.g., `"all"` or JSON list/id identifying `Dataset A` / `Dataset B`) and `rotation_state String @default("")` (JSON snapshot of active shard per dataset for live UI display).
+- [x] Add Next.js API route `ui/src/app/api/jobs/[jobID]/rotate_dataset/route.ts` and client helper `rotateDatasetNow(jobID, target)` in `ui/src/utils/jobs.ts`.
+- [x] Extend the `<Cog>` gear menu in `ui/src/components/JobActionBar.tsx` with **`Rotate Dataset Next Step`** submenu/items (`Dataset A`, `Dataset B`, ..., `All Rotation-Enabled Datasets`).
+- [x] Extend `DiffusionTrainer` (`extensions_built_in/sd_trainer/DiffusionTrainer.py`) with `should_rotate_dataset()` and `maybe_rotate_dataset()` inside `end_step_hook()` (with defensive SQLite column handling for un-migrated DBs), gated to execute only when `not self.is_grad_accumulation_step`.
+- [x] Add an optional headless trigger mechanism (watching `rotate_dataset.cmd` in the job folder) so CLI `run.py` cloud jobs can also trigger manual rotation cleanly without the Web UI.
 
 ### 1D. Data-Plane Verification & CPU Unit Tests
-- [ ] Write CPU unit tests in `testing/test_dataset_rotation.py`:
+- [x] Write CPU unit tests in `testing/test_dataset_rotation.py`:
   - Verify immutable `batch_indices` + `ConcatDataset.cumulative_sizes` preservation across switches.
   - Verify `DataLoader(..., persistent_workers=True, num_workers=2)` receives updated shard indices from `RotationAwareSampler` and tags `(rotation_dataset_id, shard_id)` accurately (including stale-batch detection).
   - Verify Dataset A rotating `A1 -> A2` leaves Dataset B on `B1` with unchanged weights/proportions.
@@ -88,6 +88,7 @@ Layer independent per-dataset loss measurement, early timestep normalization, an
   - Optional variance / confidence gating (`max_loss_cv` / `confidence_z`) so noisy spikes do not trigger prematurely.
   - `warmup_steps`, `min_steps_per_shard`, and `max_steps_per_shard` residency bounds.
   - `rotation_order`: `round_robin`, `random_no_repeat`, `highest_last_loss`.
+- [ ] Add optional dynamic per-dataset `sampling_weight` rebalancing building on `DatasetRotationController.set_sampling_weight()` (already wired in Phase 1) so automatic scheduling can boost or dial back dataset exposure frequency when concepts drift or share dominant features.
 - [ ] Log per-dataset metrics to TensorBoard/WandB (`rotation/<dataset_id>/active_shard`, `raw_loss`, `norm_loss`, `rolling_loss`, `slope`, `steps_in_shard`, `switch_count`).
 - [ ] Expand `testing/test_dataset_rotation.py` to cover timestep-bin normalization, consecutive-window plateau, slope, variance gating, patience, min/max residency, and mixed-batch provenance extraction.
 

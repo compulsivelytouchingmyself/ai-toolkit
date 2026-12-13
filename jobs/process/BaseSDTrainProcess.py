@@ -164,6 +164,21 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if raw_datasets is not None and len(raw_datasets) > 0:
             for raw_dataset in raw_datasets:
                 dataset = DatasetConfig(**raw_dataset)
+                if (
+                    self.train_config.dataset_rotation is not None
+                    and not dataset.is_reg
+                    and not getattr(dataset, '_has_explicit_rotation', False)
+                ):
+                    dataset.rotation = self.train_config.dataset_rotation.clone()
+                    if dataset.shard_size is not None and dataset.num_shards is not None:
+                        dataset.rotation.shard_size = dataset.shard_size
+                        dataset.rotation.num_shards = dataset.num_shards
+                    elif dataset.shard_size is not None:
+                        dataset.rotation.shard_size = dataset.shard_size
+                        dataset.rotation.num_shards = None
+                    elif dataset.num_shards is not None:
+                        dataset.rotation.num_shards = dataset.num_shards
+                        dataset.rotation.shard_size = None
                 # handle trigger word per dataset
                 if dataset.trigger_word is None and self.trigger_word is not None:
                     dataset.trigger_word = self.trigger_word
@@ -274,6 +289,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.additional_logs = {}
         # cached latents, prompt embeds, and fixed noise for validation
         self._validation_cache = None
+        self.dataset_rotation_controller = None
+        self._pending_rotation_state = None
+        self._rotation_ui_dirty = False
 
     def post_process_generate_image_config_list(self, generate_image_config_list: List[GenerateImageConfig]):
         # override in subclass
@@ -415,7 +433,48 @@ class BaseSDTrainProcess(BaseTrainProcess):
             'step': self.step_num,
             'epoch': self.epoch_num,
         })
+        if getattr(self, 'dataset_rotation_controller', None) is not None:
+            info['dataset_rotation'] = self.dataset_rotation_controller.state_dict()
         return info
+
+    def rotate_dataset(self, target=None, reason: str = "manual") -> List[dict]:
+        controller = getattr(self, 'dataset_rotation_controller', None)
+        if controller is None:
+            return []
+        events = controller.rotate(target=target, step=self.step_num, reason=reason)
+        for ev in events:
+            print_acc(
+                f"[DatasetRotation] step={ev['step']} rotated '{ev['dataset_id']}' "
+                f"({ev['label']}): shard {ev['old_shard']} -> {ev['new_shard']} "
+                f"({ev['new_shard'] + 1}/{ev['num_shards']}) [reason={ev['reason']}]"
+            )
+        if events:
+            self._rotation_ui_dirty = True
+        return events
+
+    def _check_cli_rotation_trigger(self):
+        if getattr(self, 'dataset_rotation_controller', None) is None:
+            return
+        if not getattr(self, 'save_root', None):
+            return
+        cmd_path = os.path.join(self.save_root, "rotate_dataset.cmd")
+        if not os.path.exists(cmd_path):
+            return
+        try:
+            with open(cmd_path, 'r', encoding='utf-8') as f:
+                raw = f.read().strip()
+        finally:
+            try:
+                os.remove(cmd_path)
+            except OSError:
+                pass
+        if raw == '' or raw.lower() in ('all', '*'):
+            target = 'all'
+        elif '\n' in raw and not raw.lstrip().startswith('['):
+            target = [line.strip() for line in raw.splitlines() if line.strip()]
+        else:
+            target = raw
+        self.rotate_dataset(target=target, reason="cli_manual")
 
     def clean_up_saves(self):
         if not self.accelerator.is_main_process:
@@ -502,7 +561,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         pass
     
     def end_step_hook(self):
-        pass
+        if not self.is_grad_accumulation_step:
+            self._check_cli_rotation_trigger()
 
     def drop_optimizer_state(self, params):
         # params that start over: the optimizer rebuilds their state on the next step
@@ -893,12 +953,20 @@ class BaseSDTrainProcess(BaseTrainProcess):
         else:
             meta = load_metadata_from_safetensors(path)
         # if 'training_info' in Orderdict keys
-        if meta is not None and 'training_info' in meta and 'step' in meta['training_info'] and self.train_config.start_step is None:
-            self.step_num = meta['training_info']['step']
-            if 'epoch' in meta['training_info']:
-                self.epoch_num = meta['training_info']['epoch']
-            self.start_step = self.step_num
-            print_acc(f"Found step {self.step_num} in metadata, starting from there")
+        if meta is not None and 'training_info' in meta:
+            training_info = meta['training_info']
+            if 'step' in training_info and self.train_config.start_step is None:
+                self.step_num = training_info['step']
+                if 'epoch' in training_info:
+                    self.epoch_num = training_info['epoch']
+                self.start_step = self.step_num
+                print_acc(f"Found step {self.step_num} in metadata, starting from there")
+            if 'dataset_rotation' in training_info and training_info['dataset_rotation'] is not None:
+                self._pending_rotation_state = training_info['dataset_rotation']
+                if getattr(self, 'dataset_rotation_controller', None) is not None:
+                    self.dataset_rotation_controller.load_state_dict(self._pending_rotation_state)
+                    self._pending_rotation_state = None
+                    self._rotation_ui_dirty = True
 
     def load_weights(self, path):
         if self.network is not None:
@@ -2266,6 +2334,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.datasets, self.train_config.batch_size, self.sd,
                 pool_datasets=self.train_config.pool_datasets,
             )
+            self.dataset_rotation_controller = getattr(self.data_loader, 'rotation_controller', None)
+            if self._pending_rotation_state is not None and self.dataset_rotation_controller is not None:
+                self.dataset_rotation_controller.load_state_dict(self._pending_rotation_state)
+                self._pending_rotation_state = None
+                self._rotation_ui_dirty = True
         if self.datasets_reg is not None:
             self.data_loader_reg = get_dataloader_from_datasets(
                 self.datasets_reg, self.train_config.batch_size, self.sd,
@@ -2608,21 +2681,31 @@ class BaseSDTrainProcess(BaseTrainProcess):
                                 batch = next(dataloader_iterator_reg)
                         is_reg_step = True
                     elif dataloader is not None:
-                        try:
-                            with self.timer('get_batch'):
-                                batch = next(dataloader_iterator)
-                        except StopIteration:
-                            with self.timer('reset_batch'):
-                                # hit the end of an epoch, reset
-                                dataloader_iterator = iter(dataloader)
-                                trigger_dataloader_setup_epoch(dataloader)
-                                self.epoch_num += 1
-                                if self.train_config.gradient_accumulation_steps == -1:
-                                    # if we are accumulating for an entire epoch, trigger a step
-                                    self.is_grad_accumulation_step = False
-                                    self.grad_accumulation_step = 0
-                            with self.timer('get_batch'):
-                                batch = next(dataloader_iterator)
+                        for _stale_attempt in range(33):
+                            try:
+                                with self.timer('get_batch'):
+                                    batch = next(dataloader_iterator)
+                            except StopIteration:
+                                with self.timer('reset_batch'):
+                                    # hit the end of an epoch, reset
+                                    dataloader_iterator = iter(dataloader)
+                                    trigger_dataloader_setup_epoch(dataloader)
+                                    self.epoch_num += 1
+                                    if self.train_config.gradient_accumulation_steps == -1:
+                                        # if we are accumulating for an entire epoch, trigger a step
+                                        self.is_grad_accumulation_step = False
+                                        self.grad_accumulation_step = 0
+                                with self.timer('get_batch'):
+                                    batch = next(dataloader_iterator)
+                            if (
+                                self.dataset_rotation_controller is not None
+                                and _stale_attempt < 32
+                                and self.dataset_rotation_controller.should_drop_stale_batch(batch)
+                            ):
+                                if isinstance(batch, DataLoaderBatchDTO):
+                                    batch.cleanup()
+                                continue
+                            break
                     else:
                         batch = None
                     batch_list.append(batch)
@@ -2673,6 +2756,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 print_acc("")
             else:
                 self.num_consecutive_oom = 0
+                if self.dataset_rotation_controller is not None and not is_reg_step:
+                    self.dataset_rotation_controller.record_step(batch_list, step=self.step_num)
+                    self.additional_logs.update(self.dataset_rotation_controller.get_log_metrics())
             if self.torch_profiler is not None:
                 torch.cuda.synchronize()  # Make sure all CUDA ops are done
                 self.torch_profiler.stop()

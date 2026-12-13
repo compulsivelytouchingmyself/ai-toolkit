@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
-import { Eye, Trash2, Pen, Play, Pause, Cog, X, Copy, Save, OctagonX, Image } from 'lucide-react';
+import { Eye, Trash2, Pen, Play, Pause, Cog, X, Copy, Save, OctagonX, Image, RefreshCw } from 'lucide-react';
 import { LuLoader } from 'react-icons/lu';
 import { Button } from '@headlessui/react';
 import { openConfirm } from '@/components/ConfirmModal';
@@ -10,9 +10,11 @@ import {
   stopJob,
   deleteJob,
   getAvaliableJobActions,
+  getJobConfig,
   markJobAsStopped,
   saveJobNow,
   sampleJobNow,
+  rotateDatasetNow,
 } from '@/utils/jobs';
 import { startQueue } from '@/utils/queue';
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
@@ -31,7 +33,72 @@ interface JobActionBarProps {
   menuAnchor?: 'bottom' | 'top end';
 }
 
-type PendingAction = 'start' | 'remove' | 'stop' | 'delete' | 'save' | 'sample' | 'markStopped';
+interface RotationDatasetOption {
+  datasetId: string;
+  label: string;
+  activeShard?: number;
+  numShards?: number;
+}
+
+function getRotationDatasets(job: Job): RotationDatasetOption[] {
+  try {
+    if (job.rotation_state) {
+      const stateObj = JSON.parse(job.rotation_state) as Record<string, any>;
+      const entries = Object.entries(stateObj).map(([datasetId, info]) => ({
+        datasetId,
+        label: String(info?.label || datasetId),
+        activeShard: typeof info?.active_shard === 'number' ? info.active_shard : undefined,
+        numShards: typeof info?.num_shards === 'number' ? info.num_shards : undefined,
+      }));
+      if (entries.length > 0) {
+        return entries;
+      }
+    }
+  } catch {
+    // ignore malformed live rotation_state and fall back to job_config
+  }
+
+  try {
+    const jobConfig = getJobConfig(job);
+    const processCfg = jobConfig?.config?.process?.[0];
+    const datasets = processCfg?.datasets || [];
+    const trainRot = processCfg?.train?.dataset_rotation;
+    const seen = new Set<string>();
+    const options: RotationDatasetOption[] = [];
+
+    datasets.forEach((ds, idx) => {
+      if (ds.is_reg) return;
+      const isEnabled = ds.rotation !== undefined ? Boolean(ds.rotation?.enabled) : Boolean(trainRot?.enabled);
+      if (!isEnabled) return;
+
+      const rawId =
+        ds.rotation_dataset_id ||
+        ds.rotation_group ||
+        (ds as any).rotation_id ||
+        ds.name;
+      const datasetId =
+        typeof rawId === 'string' && rawId.trim() !== '' ? rawId.trim() : `dataset_${idx}`;
+      if (seen.has(datasetId)) return;
+      seen.add(datasetId);
+
+      const rawLabel = ds.rotation_label || ds.rotation_group || ds.name;
+      let label =
+        typeof rawLabel === 'string' && rawLabel.trim() !== '' ? rawLabel.trim() : '';
+      if (!label && typeof ds.folder_path === 'string' && ds.folder_path.trim() !== '') {
+        const parts = ds.folder_path.replace(/[\\/]+$/, '').split(/[\\/]/);
+        label = parts[parts.length - 1] || datasetId;
+      }
+      if (!label) label = datasetId;
+
+      options.push({ datasetId, label });
+    });
+    return options;
+  } catch {
+    return [];
+  }
+}
+
+type PendingAction = 'start' | 'remove' | 'stop' | 'delete' | 'save' | 'sample' | 'rotate' | 'markStopped';
 
 // If the job never reports a state change (e.g. the request silently failed
 // server-side), unlock the bar after this long so it can't stay stuck.
@@ -47,6 +114,7 @@ export default function JobActionBar({
   menuAnchor = 'bottom',
 }: JobActionBarProps) {
   const { canStart, canStop, canDelete, canEdit, canRemoveFromQueue } = getAvaliableJobActions(job);
+  const rotationDatasets = job.job_type === 'train' ? getRotationDatasets(job) : [];
 
   if (!afterDelete) afterDelete = onRefresh;
 
@@ -99,7 +167,7 @@ export default function JobActionBar({
   const menuItemDisabledClass = `${menuItemClass} opacity-40 cursor-not-allowed`;
   const spinner = <LuLoader className={`${iconSizeClass} animate-spin`} />;
   const menuSpinner = <LuLoader className="w-4 h-4 animate-spin" />;
-  const menuPending = pending === 'save' || pending === 'sample' || pending === 'markStopped';
+  const menuPending = pending === 'save' || pending === 'sample' || pending === 'rotate' || pending === 'markStopped';
 
   return (
     <div className={`flex items-center flex-shrink-0 ${className ?? ''}`}>
@@ -221,7 +289,7 @@ export default function JobActionBar({
         <MenuButton className={'ml-1 sm:ml-2'}>{menuPending ? spinner : <Cog className={iconSizeClass} />}</MenuButton>
         <MenuItems
           anchor={{ to: menuAnchor, gap: 16 }}
-          className="bg-gray-900 border border-gray-700 rounded shadow-lg w-60 px-2 py-2 z-50"
+          className="bg-gray-900 border border-gray-700 rounded shadow-lg min-w-60 w-max max-w-80 px-2 py-2 z-50"
         >
           {job.job_type === 'train' && (
             <MenuItem>
@@ -277,6 +345,61 @@ export default function JobActionBar({
                 Sample Next Step
               </div>
             </MenuItem>
+          )}
+          {job.job_type === 'train' && canStop && rotationDatasets.length > 0 && (
+            <>
+              <div className="border-t border-gray-800 my-1" />
+              <div className="px-4 py-1 text-xs uppercase tracking-wider text-gray-400">
+                Rotate Dataset Next Step
+              </div>
+              {rotationDatasets.map(ds => (
+                <MenuItem key={ds.datasetId} disabled={isBusy}>
+                  <div
+                    className={isBusy ? menuItemDisabledClass : menuItemEnabledClass}
+                    onClick={() => {
+                      if (isBusy) return;
+                      runAction(
+                        'rotate',
+                        async () => {
+                          await rotateDatasetNow(job.id, ds.datasetId);
+                          if (onRefresh) onRefresh();
+                        },
+                        false,
+                      );
+                    }}
+                  >
+                    {pending === 'rotate' ? menuSpinner : <RefreshCw className="w-4 h-4 flex-shrink-0" />}
+                    <span className="truncate">{ds.label}</span>
+                    {ds.activeShard !== undefined && ds.numShards !== undefined && (
+                      <span className="ml-auto text-xs text-gray-400 pl-2">
+                        ({ds.activeShard + 1}/{ds.numShards})
+                      </span>
+                    )}
+                  </div>
+                </MenuItem>
+              ))}
+              {rotationDatasets.length > 1 && (
+                <MenuItem disabled={isBusy}>
+                  <div
+                    className={isBusy ? menuItemDisabledClass : menuItemEnabledClass}
+                    onClick={() => {
+                      if (isBusy) return;
+                      runAction(
+                        'rotate',
+                        async () => {
+                          await rotateDatasetNow(job.id, 'all');
+                          if (onRefresh) onRefresh();
+                        },
+                        false,
+                      );
+                    }}
+                  >
+                    {pending === 'rotate' ? menuSpinner : <RefreshCw className="w-4 h-4 flex-shrink-0" />}
+                    All Rotation-Enabled Datasets
+                  </div>
+                </MenuItem>
+              )}
+            </>
           )}
           <MenuItem disabled={isBusy}>
             <div

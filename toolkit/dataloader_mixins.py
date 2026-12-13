@@ -239,10 +239,39 @@ class BucketsMixin:
     def __init__(self):
         self.buckets: Dict[str, Bucket] = {}
         self.batch_indices: List[List[int]] = []
+        self.batch_shard_ids: List[int] = []
+        self.shard_batch_ranges: Dict[int, tuple] = {}
+        self.pos_to_shard: List[int] = []
+        self.num_rotation_shards: int = 1
 
     def build_batch_indices(self: 'AiToolkitDataset'):
         self.batch_indices = []
+        self.batch_shard_ids = []
+        self.shard_batch_ranges = {}
+        self.pos_to_shard = []
+        self.num_rotation_shards = 1
         batch_size = self.batch_size
+        dataset_config = getattr(self, 'dataset_config', None)
+        rotation_cfg = getattr(dataset_config, 'rotation', None) if dataset_config is not None else None
+        if rotation_cfg is not None and rotation_cfg.enabled:
+            from toolkit.dataset_rotation import partition_file_list_to_shards, build_sharded_batch_indices
+            num_shards, pos_to_shard = partition_file_list_to_shards(self.file_list, rotation_cfg)
+            label = getattr(dataset_config, 'rotation_label', None) or getattr(dataset_config, 'rotation_dataset_id', '') or ''
+            (
+                self.batch_indices,
+                self.batch_shard_ids,
+                self.shard_batch_ranges,
+                self.num_rotation_shards,
+                self.pos_to_shard,
+            ) = build_sharded_batch_indices(
+                self.buckets,
+                batch_size,
+                pos_to_shard,
+                num_shards,
+                dataset_label=label,
+            )
+            return
+
         for key, bucket in self.buckets.items():
             idx = bucket.file_list_idx
             batches = [idx[start_idx:start_idx + batch_size] for start_idx in range(0, len(idx), batch_size)]

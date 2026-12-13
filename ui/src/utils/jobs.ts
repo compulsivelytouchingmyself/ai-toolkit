@@ -82,6 +82,22 @@ export const sampleJobNow = (jobID: string) => {
   });
 };
 
+export const rotateDatasetNow = (jobID: string, target: string | string[] = 'all') => {
+  return new Promise<void>((resolve, reject) => {
+    apiClient
+      .post(`/api/jobs/${jobID}/rotate_dataset`, { target })
+      .then(res => res.data)
+      .then(data => {
+        console.log('Job set to rotate dataset on next step:', data);
+        resolve();
+      })
+      .catch(error => {
+        console.error('Error setting job to rotate dataset on next step:', error);
+        reject(error);
+      });
+  });
+};
+
 export const markJobAsStopped = (jobID: string) => {
   return new Promise<void>((resolve, reject) => {
     apiClient

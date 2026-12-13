@@ -107,6 +107,18 @@ export interface SaveConfig {
   push_to_hub: boolean;
 }
 
+export interface DatasetRotationConfig {
+  enabled: boolean;
+  trigger_mode?: 'manual' | 'fixed_interval' | 'plateau' | 'slope' | 'relative_drop' | 'absolute_threshold';
+  shard_size?: number | null;
+  num_shards?: number | null;
+  shard_seed?: number;
+  shard_strategy?: 'bucket_stratified' | 'random' | 'sequential';
+  rotation_order?: 'round_robin' | 'random_no_repeat' | 'highest_last_loss';
+  strict_stale_drop?: boolean;
+  sampling_weight?: number;
+}
+
 export interface DatasetConfig {
   batch_size?: number;
   folder_path: string;
@@ -136,6 +148,13 @@ export interface DatasetConfig {
   control_path_2?: string | null;
   control_path_3?: string | null;
   auto_frame_count?: boolean;
+  name?: string;
+  rotation_dataset_id?: string;
+  rotation_label?: string;
+  rotation_group?: string;
+  shard_size?: number | null;
+  num_shards?: number | null;
+  rotation?: DatasetRotationConfig;
 }
 
 export interface EMAConfig {
@@ -193,6 +212,7 @@ export interface TrainConfig {
   validation_config?: ValidationConfig;
   do_guidance_loss?: boolean;
   guidance_loss_target?: number;
+  dataset_rotation?: DatasetRotationConfig;
 }
 
 export interface QuantizeKwargsConfig {

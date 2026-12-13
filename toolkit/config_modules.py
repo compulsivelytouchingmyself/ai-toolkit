@@ -376,6 +376,55 @@ class DecoratorConfig:
 
 ContentOrStyleType = Literal['balanced', 'style', 'content']
 LossTarget = Literal['noise', 'source', 'unaugmented', 'differential_noise']
+RotationTriggerMode = Literal[
+    'manual',
+    'fixed_interval',
+    'plateau',
+    'slope',
+    'relative_drop',
+    'absolute_threshold',
+]
+RotationOrderMode = Literal['round_robin', 'random_no_repeat', 'highest_last_loss']
+ShardStrategy = Literal['bucket_stratified', 'random', 'sequential']
+
+
+class DatasetRotationConfig:
+    def __init__(self, **kwargs):
+        self.enabled: bool = bool(kwargs.get('enabled', False))
+        self.trigger_mode: RotationTriggerMode = kwargs.get('trigger_mode', 'manual')
+        shard_size = kwargs.get('shard_size', None)
+        self.shard_size: Optional[int] = int(shard_size) if shard_size is not None else None
+        num_shards = kwargs.get('num_shards', None)
+        self.num_shards: Optional[int] = int(num_shards) if num_shards is not None else None
+        self.shard_seed: int = int(kwargs.get('shard_seed', 42))
+        self.shard_strategy: ShardStrategy = kwargs.get('shard_strategy', 'bucket_stratified')
+        self.rotation_order: RotationOrderMode = kwargs.get('rotation_order', 'round_robin')
+        self.strict_stale_drop: bool = bool(kwargs.get('strict_stale_drop', True))
+        self.sampling_weight: float = float(kwargs.get('sampling_weight', 1.0))
+
+        # Phase 2 ready loss-accounting & auto-rotation parameters (parsed cleanly now;
+        # unused while trigger_mode == 'manual')
+        self.timestep_normalize: bool = bool(kwargs.get('timestep_normalize', True))
+        self.num_timestep_bins: int = int(kwargs.get('num_timestep_bins', 10))
+        self.loss_averaging: Literal['sma', 'ema'] = kwargs.get('loss_averaging', 'ema')
+        self.window_size: int = int(kwargs.get('window_size', 20))
+        self.compare_window_size: int = int(kwargs.get('compare_window_size', 20))
+        self.warmup_steps: int = int(kwargs.get('warmup_steps', 25))
+        self.min_improvement: float = float(kwargs.get('min_improvement', 0.01))
+        self.decline_threshold: float = float(kwargs.get('decline_threshold', 0.15))
+        loss_threshold = kwargs.get('loss_threshold', None)
+        self.loss_threshold: Optional[float] = (
+            float(loss_threshold) if loss_threshold is not None else None
+        )
+        self.min_slope: float = float(kwargs.get('min_slope', 1e-4))
+        self.patience: int = int(kwargs.get('patience', 2))
+        self.min_steps_per_shard: int = int(kwargs.get('min_steps_per_shard', 30))
+        max_steps = kwargs.get('max_steps_per_shard', None)
+        self.max_steps_per_shard: Optional[int] = int(max_steps) if max_steps is not None else None
+        self.interval_steps: int = int(kwargs.get('interval_steps', 50))
+
+    def clone(self) -> 'DatasetRotationConfig':
+        return DatasetRotationConfig(**self.__dict__)
 
 
 class TrainConfig:
@@ -628,6 +677,13 @@ class TrainConfig:
         validation = kwargs.get('validation_config', None)
         if validation is not None:
             self.validation_config: ValidationConfig = ValidationConfig(**validation)
+
+        self.dataset_rotation: Optional[DatasetRotationConfig] = None
+        dataset_rotation = kwargs.get('dataset_rotation', None)
+        if isinstance(dataset_rotation, DatasetRotationConfig):
+            self.dataset_rotation = dataset_rotation.clone()
+        elif isinstance(dataset_rotation, dict):
+            self.dataset_rotation = DatasetRotationConfig(**dataset_rotation)
 
 
 ModelArch = Literal['sd1', 'sd2', 'sd3', 'sdxl', 'pixart', 'pixart_sigma', 'auraflow', 'flux', 'flex1', 'flex2', 'lumina2', 'vega', 'ssd', 'wan21', 'anima']
@@ -937,6 +993,25 @@ class DatasetConfig:
         self.default_caption: str = kwargs.get('default_caption', None)
         # trigger word for just this dataset
         self.trigger_word: str = kwargs.get('trigger_word', None)
+        # logical rotation group identity & per-dataset independent rotation config
+        self.rotation_dataset_id: Optional[str] = kwargs.get('rotation_dataset_id', None)
+        self.rotation_label: Optional[str] = kwargs.get('rotation_label', None)
+        shard_size = kwargs.get('shard_size', None)
+        self.shard_size: Optional[int] = int(shard_size) if shard_size is not None else None
+        num_shards = kwargs.get('num_shards', None)
+        self.num_shards: Optional[int] = int(num_shards) if num_shards is not None else None
+        rotation_raw = kwargs.get('rotation', None)
+        self._has_explicit_rotation: bool = rotation_raw is not None
+        if isinstance(rotation_raw, DatasetRotationConfig):
+            self.rotation: DatasetRotationConfig = rotation_raw.clone()
+        elif isinstance(rotation_raw, dict):
+            self.rotation: DatasetRotationConfig = DatasetRotationConfig(**rotation_raw)
+        else:
+            self.rotation: DatasetRotationConfig = DatasetRotationConfig()
+        if self.shard_size is not None and self.rotation.shard_size is None:
+            self.rotation.shard_size = self.shard_size
+        if self.num_shards is not None and self.rotation.num_shards is None:
+            self.rotation.num_shards = self.num_shards
         # set automatically from the train config when diff output preservation is enabled.
         # the dataset trigger word is replaced with the class in the caption for DOP embeddings
         self.diff_output_preservation: bool = kwargs.get('diff_output_preservation', False)
@@ -1136,6 +1211,41 @@ def preprocess_dataset_raw_config(raw_config: List[dict]) -> List[dict]:
         if not split:
             path_split_config.append(dataset)
     raw_config = path_split_config
+
+    # Stamp logical rotation_dataset_id and rotation_label BEFORE resolution expansion
+    # so multi-resolution splits of the same dataset remain aligned in one logical group.
+    stamped_config = []
+    for idx, dataset in enumerate(raw_config):
+        dataset_copy = dataset.copy()
+        rot_id = (
+            dataset_copy.get('rotation_dataset_id')
+            or dataset_copy.get('rotation_group')
+            or dataset_copy.get('rotation_id')
+            or dataset_copy.get('name')
+        )
+        if not isinstance(rot_id, str) or rot_id.strip() == '':
+            rot_id = f"dataset_{idx}"
+        else:
+            rot_id = rot_id.strip()
+
+        rot_label = (
+            dataset_copy.get('rotation_label')
+            or dataset_copy.get('rotation_group')
+            or dataset_copy.get('name')
+        )
+        if not isinstance(rot_label, str) or rot_label.strip() == '':
+            path_val = dataset_copy.get('folder_path') or dataset_copy.get('dataset_path')
+            if isinstance(path_val, str) and path_val.strip() != '':
+                rot_label = os.path.basename(os.path.normpath(path_val.strip())) or rot_id
+            else:
+                rot_label = rot_id
+        else:
+            rot_label = rot_label.strip()
+
+        dataset_copy['rotation_dataset_id'] = rot_id
+        dataset_copy['rotation_label'] = rot_label
+        stamped_config.append(dataset_copy)
+    raw_config = stamped_config
 
     # split up datasets by resolutions
     new_config = []
@@ -1575,3 +1685,23 @@ def validate_configs(
     
     if train_config.diff_output_preservation and train_config.blank_prompt_preservation:
         raise ValueError("Cannot use both differential output preservation and blank prompt preservation at the same time. Please set one of them to False.")
+
+    for dataset in dataset_configs:
+        rot = getattr(dataset, 'rotation', None)
+        if rot is not None and rot.enabled:
+            if train_config.pool_datasets:
+                raise ValueError("Independent dataset rotation currently requires train.pool_datasets=False")
+            if not dataset.buckets:
+                raise ValueError(
+                    f"Independent dataset rotation currently requires buckets=True on dataset '{dataset.rotation_dataset_id}'"
+                )
+            if dataset.is_reg:
+                raise ValueError("Independent dataset rotation is not supported on regularization (is_reg=True) datasets")
+            if rot.shard_size is not None and rot.num_shards is not None:
+                raise ValueError("Specify either shard_size or num_shards, not both")
+            if rot.shard_size is not None and rot.shard_size < 1:
+                raise ValueError(f"shard_size must be >= 1, got {rot.shard_size}")
+            if rot.num_shards is not None and rot.num_shards < 1:
+                raise ValueError(f"num_shards must be >= 1, got {rot.num_shards}")
+            if rot.sampling_weight <= 0:
+                raise ValueError(f"sampling_weight must be > 0, got {rot.sampling_weight}")

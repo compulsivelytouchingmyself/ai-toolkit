@@ -224,6 +224,9 @@ class FileItemDTO(
         self.network_weight: float = self.dataset_config.network_weight
         self.is_reg = self.dataset_config.is_reg
         self.prior_reg = self.dataset_config.prior_reg
+        self.rotation_dataset_id: Union[str, None] = getattr(self.dataset_config, "rotation_dataset_id", None)
+        self.shard_id: Union[int, None] = kwargs.get("shard_id", None)
+        self.num_rotation_shards: Union[int, None] = kwargs.get("num_rotation_shards", None)
         self.tensor: Union[torch.Tensor, None] = None
         self.audio_data = None
         self.audio_tensor = None
@@ -398,6 +401,18 @@ class DataLoaderBatchDTO:
             self.loss_multiplier_list: List[float] = [
                 x.loss_multiplier for x in self.file_items
             ]
+            self.rotation_dataset_ids: List[Union[str, None]] = [
+                getattr(x, "rotation_dataset_id", None) for x in self.file_items
+            ]
+            self.shard_ids: List[Union[int, None]] = [
+                getattr(x, "shard_id", None) for x in self.file_items
+            ]
+            self.rotation_dataset_id: Union[str, None] = (
+                self.rotation_dataset_ids[0] if self.rotation_dataset_ids else None
+            )
+            self.shard_id: Union[int, None] = (
+                self.shard_ids[0] if self.shard_ids else None
+            )
 
             if any([x.clip_image_tensor is not None for x in self.file_items]):
                 # find one to use as a base
