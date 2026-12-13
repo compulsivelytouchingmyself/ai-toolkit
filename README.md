@@ -5,8 +5,8 @@ An experimental research fork of [ostris/ai-toolkit](https://github.com/ostris/a
 While **Qwen-Image-2.1** (Base & Turbo) is the initial cloud-compute validation target, the core primitives are architecture-agnostic and apply across characters, artistic styles, similar objects, physiological/anatomical configurations, and fine-grained visual categories.
 
 > [!NOTE]
-> **Status: Phase 0 (Refined Architecture & Implementation Roadmap)**
-> The experimental features below are currently specified in [`TODO.md`](./TODO.md) and [`AGENTS.md`](./AGENTS.md) and are **not yet implemented** in code. Upstream AI Toolkit behavior remains intact.
+> **Status: Phases 1 & 2 Implemented (Data-Plane Dataset Rotation, Per-Dataset Loss Accounting & Automatic Scheduling); Phase 3+ Planned**
+> Independent cache-backed dataset rotation, manual runtime controls, per-dataset loss tracking, early timestep normalization, automatic triggers, and dynamic `sampling_weight` rebalancing are implemented and CPU-tested. Phase 3 (per-dataset DOP tokens & bounded Inverse DOP) and Phase 4 (job-creation Web UI forms) remain planned in [`TODO.md`](./TODO.md). Upstream AI Toolkit behavior stays intact when opt-in flags are disabled.
 >
 > For upstream installation, full model support lists, and standard training documentation, see [`UPSTREAM_README.md`](./UPSTREAM_README.md).
 
@@ -24,7 +24,7 @@ Training a single LoRA to represent multiple distinct concepts inside a shared p
 
 ## Core Architectural Pillars
 
-### 1. Independent, Cache-Backed Dataset Rotation (Data-Plane Operation) — *Planned*
+### 1. Independent, Cache-Backed Dataset Rotation (Data-Plane Operation) — *Implemented (Phase 1)*
 
 Multiple conceptual datasets remain **active simultaneously** in the same training job. Rotation occurs **independently within each dataset's precomputed shards**, refreshing the training evidence for a concept when it reaches diminishing returns without removing that concept from training or interrupting any other dataset:
 
@@ -40,15 +40,15 @@ Multiple conceptual datasets remain **active simultaneously** in the same traini
 - **Cached Sample Eligibility beneath Unpooled, Bucketed `AiToolkitDataset` + `ConcatDataset`:** All latents, masks, and text embeddings (`normal`, `DOP`, and `Inverse DOP` peer captions) are cached once before training without physical file duplication. Each dataset holds precomputed shard manifests and rotates eligibility via a main-process `RotationAwareSampler`, preserving `ConcatDataset.cumulative_sizes` and `persistent_workers=True` across OS platforms. *(Initially targeting unpooled, bucketed datasets; pooled/unbucketed compatibility comes later.)*
 - **Manual Rotation First:** Extends AI Toolkit's existing active-job gear menu (`Save Next Step`, `Sample Next Step`) with **`Rotate Dataset Next Step`** (for Dataset A, Dataset B, or All Rotation-Enabled Datasets). Manual and automatic triggers call the exact same backend rotation method at safe post-optimizer-step boundaries.
 
-### 2. Independent Per-Dataset Loss Accounting — *Planned*
+### 2. Independent Per-Dataset Loss Accounting & Automatic Rotation — *Implemented (Phase 2)*
 
 Each dataset tracks its own reconstruction loss history (captured at the per-sample tensor level before preservation/Inverse DOP terms, excluding regularization, OOM-skipped, and stale prefetched batches):
 
 - **Early Timestep-Normalized Loss:** Normalizes per-sample reconstruction loss against online per-dataset, per-timestep-bin baselines so random timestep/noise variance does not hide real trends—especially important on narrow-loss-band models like Qwen-Image-2.1.
-- **Diminishing-Returns Heuristic Suite:** Supports `fixed_interval`, `plateau` (consecutive rolling-window comparisons, `min_improvement`, `patience`), rolling `slope`, `relative_drop`, `absolute_threshold`, optional variance/confidence gating, and `min_steps_per_shard` / `max_steps_per_shard` bounds.
+- **Diminishing-Returns Heuristic Suite:** Supports `fixed_interval`, `plateau` (consecutive rolling-window comparisons, `min_improvement`, `patience`), rolling `slope`, `relative_drop`, `absolute_threshold`, optional variance/confidence gating (`max_loss_cv`, `confidence_z`), `min_steps_per_shard` / `max_steps_per_shard` bounds, and optional dynamic per-dataset `sampling_weight` rebalancing (`dynamic_weight`).
 - *Important framing:* Loss is treated strictly as a **refresh heuristic** for rotating training evidence, not definitive proof that a concept has been learned or memorized.
 
-### 3. Per-Dataset Tokens & Multi-Concept Inverse DOP (`inverse_dop`) — *Planned*
+### 3. Per-Dataset Tokens & Multi-Concept Inverse DOP (`inverse_dop`) — *Planned (Phase 3)*
 
 - **Per-Dataset Concept Tokens & DOP Class Override:** Resolves each non-reg dataset's token automatically (`dataset.trigger_word` → `dataset.default_caption` fallback → global `trigger_word`) and allows per-dataset `diff_output_preservation_class` overrides (supporting both same-class pairs like `"woman"`/`"woman"` and mixed-class pairs like `"woman"`/`"man"`).
 - **Bounded Contrastive Formulations:** Instead of unbounded negative MSE (which diverges to $-\infty$), supports three bounded formulations:
@@ -60,10 +60,10 @@ Each dataset tracks its own reconstruction loss history (captured at the per-sam
 
 ---
 
-## Draft Target YAML Example (Schema Under Development)
+## Target YAML Example (Phases 1–2 Active; Phase 3 Inverse DOP Pending)
 
 > [!WARNING]
-> **Target schema only — not yet runnable until Phases 1–3 in [`TODO.md`](./TODO.md) are completed.**
+> **Dataset rotation & Phase 2 loss options below are active now; per-dataset `trigger_word`/DOP class migration and `inverse_dop_*` options require Phase 3 in [`TODO.md`](./TODO.md).**
 
 ```yaml
 ---

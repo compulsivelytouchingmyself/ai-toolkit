@@ -1054,6 +1054,31 @@ class SDTrainer(BaseSDTrainProcess):
         except:
             # todo handle mask with video models
             pass
+        if not is_reg and getattr(self, 'dataset_rotation_controller', None) is not None:
+            from toolkit.dataset_rotation import extract_per_sample_loss_records
+            scheduler_cfg = getattr(
+                getattr(getattr(self, 'sd', None), 'noise_scheduler', None),
+                'config',
+                None,
+            )
+            num_train_timesteps = (
+                getattr(scheduler_cfg, 'num_train_timesteps', None)
+                or getattr(self.train_config, 'num_train_timesteps', None)
+                or 1000
+            )
+            records = extract_per_sample_loss_records(
+                loss,
+                batch,
+                timesteps=timesteps,
+                num_train_timesteps=num_train_timesteps,
+                item_indices=kwargs.get('rotation_item_indices'),
+            )
+            if records:
+                pending = getattr(self, '_pending_rotation_loss_records', None)
+                if pending is None:
+                    self._pending_rotation_loss_records = records
+                else:
+                    pending.extend(records)
         if prior_loss is not None:
             loss = loss + prior_loss
 
@@ -1695,7 +1720,7 @@ class SDTrainer(BaseSDTrainProcess):
             else:
                 prompt_2_list = [prompts_2]
 
-        for noisy_latents, noise, timesteps, conditioned_prompts, imgs, adapter_images, clip_images, mask_multiplier, prompt_2 in zip(
+        for _sub_idx, (noisy_latents, noise, timesteps, conditioned_prompts, imgs, adapter_images, clip_images, mask_multiplier, prompt_2) in enumerate(zip(
                 noisy_latents_list,
                 noise_list,
                 timesteps_list,
@@ -1705,7 +1730,7 @@ class SDTrainer(BaseSDTrainProcess):
                 clip_images_list,
                 mask_multiplier_list,
                 prompt_2_list
-        ):
+        )):
 
             # if self.train_config.negative_prompt is not None:
             #     # add negative prompt
@@ -2278,6 +2303,7 @@ class SDTrainer(BaseSDTrainProcess):
                             batch=batch,
                             mask_multiplier=mask_multiplier,
                             prior_pred=prior_to_calculate_loss,
+                            rotation_item_indices=[_sub_idx] if self.train_config.single_item_batching else None,
                         )
                     
                     if self.train_config.diff_output_preservation or self.train_config.blank_prompt_preservation:
@@ -2342,6 +2368,7 @@ class SDTrainer(BaseSDTrainProcess):
         # flush()
 
     def hook_train_loop(self, batch: Union[DataLoaderBatchDTO, List[DataLoaderBatchDTO]]):
+        self._pending_rotation_loss_records = []
         if isinstance(batch, list):
             batch_list = batch
         else:

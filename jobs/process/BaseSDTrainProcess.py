@@ -292,6 +292,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.dataset_rotation_controller = None
         self._pending_rotation_state = None
         self._rotation_ui_dirty = False
+        self._pending_rotation_loss_records: List[dict] = []
 
     def post_process_generate_image_config_list(self, generate_image_config_list: List[GenerateImageConfig]):
         # override in subclass
@@ -560,9 +561,37 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def done_hook(self):
         pass
     
+    def _check_ui_rotation_trigger(self):
+        # Implemented by UI trainer subclasses such as DiffusionTrainer.
+        return
+
+    def _maybe_auto_rotate_datasets(self):
+        controller = getattr(self, 'dataset_rotation_controller', None)
+        if controller is None:
+            return
+        for dataset_id, reason in controller.evaluate_auto_rotations():
+            self.rotate_dataset(target=dataset_id, reason=reason)
+
+    def _maybe_rebalance_sampling_weights(self):
+        controller = getattr(self, 'dataset_rotation_controller', None)
+        if controller is None:
+            return
+        events = controller.rebalance_sampling_weights(step=self.step_num)
+        for ev in events:
+            print_acc(
+                f"[DatasetRotation] step={ev['step']} rebalanced weight for '{ev['dataset_id']}' "
+                f"({ev['label']}): {ev['old_weight']:.3f} -> {ev['new_weight']:.3f} "
+                f"[drift_ratio={ev['drift_ratio']:.3f}]"
+            )
+        if events:
+            self._rotation_ui_dirty = True
+
     def end_step_hook(self):
         if not self.is_grad_accumulation_step:
             self._check_cli_rotation_trigger()
+            self._check_ui_rotation_trigger()
+            self._maybe_auto_rotate_datasets()
+            self._maybe_rebalance_sampling_weights()
 
     def drop_optimizer_state(self, params):
         # params that start over: the optimizer rebuilds their state on the next step
@@ -2731,6 +2760,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.torch_profiler.start()
             did_oom = False
             loss_dict = None
+            self._pending_rotation_loss_records = []
             try:
                 with self.accelerator.accumulate(self.modules_being_trained):
                     loss_dict = self.hook_train_loop(batch_list)
@@ -2742,6 +2772,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 else:
                     raise  # not an OOM; surface real errors
             if did_oom:
+                self._pending_rotation_loss_records = []
                 self.num_consecutive_oom += 1
                 if self.num_consecutive_oom > 3:
                     raise RuntimeError("OOM during training step 3 times in a row, aborting training")
@@ -2756,8 +2787,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 print_acc("")
             else:
                 self.num_consecutive_oom = 0
-                if self.dataset_rotation_controller is not None and not is_reg_step:
-                    self.dataset_rotation_controller.record_step(batch_list, step=self.step_num)
+                if is_reg_step:
+                    self._pending_rotation_loss_records = []
+                elif self.dataset_rotation_controller is not None:
+                    self.dataset_rotation_controller.record_step(
+                        batch_list,
+                        step=self.step_num,
+                        loss_records=self._pending_rotation_loss_records,
+                    )
+                    self._pending_rotation_loss_records = []
                     self.additional_logs.update(self.dataset_rotation_controller.get_log_metrics())
             if self.torch_profiler is not None:
                 torch.cuda.synchronize()  # Make sure all CUDA ops are done
@@ -2862,6 +2900,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                                         for key, value in loss_dict.items():
                                             self.writer.add_scalar(f"{key}", value, self.step_num)
                                         self.writer.add_scalar(f"lr", learning_rate, self.step_num)
+                                    if self.additional_logs is not None:
+                                        for key, value in self.additional_logs.items():
+                                            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                                                val_f = float(value)
+                                                if np.isfinite(val_f):
+                                                    self.writer.add_scalar(key, val_f, self.step_num)
 
                         if self.accelerator.is_main_process:
                             # log to logger

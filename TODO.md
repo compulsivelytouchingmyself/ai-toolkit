@@ -69,28 +69,28 @@ Prioritize a rock-solid, uninterrupted **data-plane** rotation mechanism before 
 Layer independent per-dataset loss measurement, early timestep normalization, and diminishing-returns triggers onto the verified Phase 1 rotation hook.
 
 ### 2A. Dataset-Provenance Reconstruction Loss Hook
-- [ ] Capture per-sample reconstruction losses in `SDTrainer.calculate_loss()` (`extensions_built_in/sd_trainer/SDTrainer.py:1046-1056`) right after `(B,)` reduction (`loss.mean([1,2,3])` / `loss.mean([1,2,3,4]) * loss_multiplier`) and **before** `prior_loss`, DOP preservation loss, Inverse DOP loss, or batch mean.
-- [ ] Pair each scalar sample loss with `(rotation_dataset_id, shard_id, timestep)` from `batch.file_items` and `timesteps` (supporting both homogeneous dataset batches and any future mixed-batch configs).
-- [ ] Exclude regularization steps (`is_reg_step`), OOM-skipped steps (`did_oom`), and prefetched stale-shard samples from rotation loss accounting.
+- [x] Capture per-sample reconstruction losses in `SDTrainer.calculate_loss()` (`extensions_built_in/sd_trainer/SDTrainer.py:1046-1056`) right after `(B,)` reduction (`loss.mean([1,2,3])` / `loss.mean([1,2,3,4]) * loss_multiplier`) and **before** `prior_loss`, DOP preservation loss, Inverse DOP loss, or batch mean.
+- [x] Pair each scalar sample loss with `(rotation_dataset_id, shard_id, timestep)` from `batch.file_items` and `timesteps` (supporting both homogeneous dataset batches and any future mixed-batch configs).
+- [x] Exclude regularization steps (`is_reg_step`), OOM-skipped steps (`did_oom`), and prefetched stale-shard samples from rotation loss accounting.
 
 ### 2B. Early Timestep-Normalized Loss Investigation & Tracker
-- [ ] Implement online **per-dataset, per-timestep-bin** loss normalization inside `toolkit/dataset_rotation.py` (configurable `timestep_normalize: bool = True`, `num_timestep_bins: int = 10` or `16`, EMA baseline per bin):
+- [x] Implement online **per-dataset, per-timestep-bin** loss normalization inside `toolkit/dataset_rotation.py` (configurable `timestep_normalize: bool = True`, `num_timestep_bins: int = 10` or `16`, EMA baseline per bin):
   - Counters random timestep/noise variance that obscures narrow-band learning curves (such as Qwen-Image-2.1) over short windows.
   - Keep raw reconstruction loss logged alongside normalized loss for transparent comparison.
 
 ### 2C. Diminishing-Returns Heuristics & Automatic Triggers
-- [ ] Implement configurable trigger modes in `DatasetRotationController`:
+- [x] Implement configurable trigger modes in `DatasetRotationController`:
   - `fixed_interval`: rotate after `interval_steps` residency steps (clean baseline control).
   - `plateau`: consecutive rolling-window comparison (`window_size` vs `compare_window_size`) requiring improvement `< min_improvement` for `patience` evaluations.
   - `slope`: rolling linear regression slope flattened above `-min_slope` for `patience` steps.
   - `relative_drop` / `absolute_threshold`: retain fractional drop below shard warmup baseline and fixed scalar threshold.
-- [ ] Add guardrails:
+- [x] Add guardrails:
   - Optional variance / confidence gating (`max_loss_cv` / `confidence_z`) so noisy spikes do not trigger prematurely.
   - `warmup_steps`, `min_steps_per_shard`, and `max_steps_per_shard` residency bounds.
   - `rotation_order`: `round_robin`, `random_no_repeat`, `highest_last_loss`.
-- [ ] Add optional dynamic per-dataset `sampling_weight` rebalancing building on `DatasetRotationController.set_sampling_weight()` (already wired in Phase 1) so automatic scheduling can boost or dial back dataset exposure frequency when concepts drift or share dominant features.
-- [ ] Log per-dataset metrics to TensorBoard/WandB (`rotation/<dataset_id>/active_shard`, `raw_loss`, `norm_loss`, `rolling_loss`, `slope`, `steps_in_shard`, `switch_count`).
-- [ ] Expand `testing/test_dataset_rotation.py` to cover timestep-bin normalization, consecutive-window plateau, slope, variance gating, patience, min/max residency, and mixed-batch provenance extraction.
+- [x] Add optional dynamic per-dataset `sampling_weight` rebalancing building on `DatasetRotationController.set_sampling_weight()` (already wired in Phase 1) so automatic scheduling can boost or dial back dataset exposure frequency when concepts drift or share dominant features.
+- [x] Log per-dataset metrics to TensorBoard/WandB (`rotation/<dataset_id>/active_shard`, `raw_loss`, `norm_loss`, `rolling_loss`, `slope`, `steps_in_shard`, `switch_count`).
+- [x] Expand `testing/test_dataset_rotation.py` to cover timestep-bin normalization, consecutive-window plateau, slope, variance gating, patience, min/max residency, and mixed-batch provenance extraction.
 
 ---
 

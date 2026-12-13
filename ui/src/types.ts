@@ -117,6 +117,30 @@ export interface DatasetRotationConfig {
   rotation_order?: 'round_robin' | 'random_no_repeat' | 'highest_last_loss';
   strict_stale_drop?: boolean;
   sampling_weight?: number;
+  timestep_normalize?: boolean;
+  num_timestep_bins?: number;
+  timestep_bin_ema_decay?: number;
+  loss_averaging?: 'sma' | 'ema';
+  ema_alpha?: number | null;
+  window_size?: number;
+  compare_window_size?: number;
+  warmup_steps?: number;
+  min_improvement?: number;
+  decline_threshold?: number;
+  loss_threshold?: number | null;
+  min_slope?: number;
+  patience?: number;
+  min_steps_per_shard?: number;
+  max_steps_per_shard?: number | null;
+  interval_steps?: number;
+  max_loss_cv?: number | null;
+  confidence_z?: number | null;
+  dynamic_weight?: boolean;
+  weight_rebalance_every?: number;
+  min_sampling_weight?: number;
+  max_sampling_weight?: number;
+  weight_ema_alpha?: number;
+  weight_temperature?: number;
 }
 
 export interface DatasetConfig {

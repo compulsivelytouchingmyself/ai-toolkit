@@ -422,6 +422,19 @@ class DatasetRotationConfig:
         max_steps = kwargs.get('max_steps_per_shard', None)
         self.max_steps_per_shard: Optional[int] = int(max_steps) if max_steps is not None else None
         self.interval_steps: int = int(kwargs.get('interval_steps', 50))
+        self.timestep_bin_ema_decay: float = float(kwargs.get('timestep_bin_ema_decay', 0.98))
+        ema_alpha = kwargs.get('ema_alpha', None)
+        self.ema_alpha: Optional[float] = float(ema_alpha) if ema_alpha is not None else None
+        max_loss_cv = kwargs.get('max_loss_cv', None)
+        self.max_loss_cv: Optional[float] = float(max_loss_cv) if max_loss_cv is not None else None
+        confidence_z = kwargs.get('confidence_z', None)
+        self.confidence_z: Optional[float] = float(confidence_z) if confidence_z is not None else None
+        self.dynamic_weight: bool = bool(kwargs.get('dynamic_weight', False))
+        self.weight_rebalance_every: int = int(kwargs.get('weight_rebalance_every', 20))
+        self.min_sampling_weight: float = float(kwargs.get('min_sampling_weight', 0.5))
+        self.max_sampling_weight: float = float(kwargs.get('max_sampling_weight', 2.0))
+        self.weight_ema_alpha: float = float(kwargs.get('weight_ema_alpha', 0.2))
+        self.weight_temperature: float = float(kwargs.get('weight_temperature', 1.0))
 
     def clone(self) -> 'DatasetRotationConfig':
         return DatasetRotationConfig(**self.__dict__)
@@ -1705,3 +1718,57 @@ def validate_configs(
                 raise ValueError(f"num_shards must be >= 1, got {rot.num_shards}")
             if rot.sampling_weight <= 0:
                 raise ValueError(f"sampling_weight must be > 0, got {rot.sampling_weight}")
+            if rot.trigger_mode not in (
+                'manual',
+                'fixed_interval',
+                'plateau',
+                'slope',
+                'relative_drop',
+                'absolute_threshold',
+            ):
+                raise ValueError(f"Invalid rotation trigger_mode: {rot.trigger_mode}")
+            if rot.loss_averaging not in ('sma', 'ema'):
+                raise ValueError(f"Invalid rotation loss_averaging: {rot.loss_averaging}")
+            if rot.num_timestep_bins < 1:
+                raise ValueError(f"num_timestep_bins must be >= 1, got {rot.num_timestep_bins}")
+            if not (0.0 <= rot.timestep_bin_ema_decay < 1.0):
+                raise ValueError(
+                    f"timestep_bin_ema_decay must be in [0, 1), got {rot.timestep_bin_ema_decay}"
+                )
+            if rot.window_size < 1:
+                raise ValueError(f"window_size must be >= 1, got {rot.window_size}")
+            if rot.compare_window_size < 1:
+                raise ValueError(f"compare_window_size must be >= 1, got {rot.compare_window_size}")
+            if rot.patience < 1:
+                raise ValueError(f"patience must be >= 1, got {rot.patience}")
+            if rot.interval_steps < 1:
+                raise ValueError(f"interval_steps must be >= 1, got {rot.interval_steps}")
+            if rot.min_steps_per_shard < 0:
+                raise ValueError(f"min_steps_per_shard must be >= 0, got {rot.min_steps_per_shard}")
+            if rot.warmup_steps < 1:
+                raise ValueError(f"warmup_steps must be >= 1, got {rot.warmup_steps}")
+            if rot.max_steps_per_shard is not None and rot.max_steps_per_shard < max(1, rot.min_steps_per_shard):
+                raise ValueError(
+                    f"max_steps_per_shard ({rot.max_steps_per_shard}) must be >= max(1, min_steps_per_shard) ({max(1, rot.min_steps_per_shard)})"
+                )
+            if rot.trigger_mode == 'absolute_threshold' and rot.loss_threshold is None:
+                raise ValueError("trigger_mode='absolute_threshold' requires loss_threshold to be set")
+            if rot.ema_alpha is not None and not (0.0 < rot.ema_alpha <= 1.0):
+                raise ValueError(f"ema_alpha must be in (0, 1], got {rot.ema_alpha}")
+            if rot.max_loss_cv is not None and rot.max_loss_cv <= 0:
+                raise ValueError(f"max_loss_cv must be > 0, got {rot.max_loss_cv}")
+            if rot.confidence_z is not None and rot.confidence_z < 0:
+                raise ValueError(f"confidence_z must be >= 0, got {rot.confidence_z}")
+            if rot.dynamic_weight:
+                if rot.min_sampling_weight <= 0:
+                    raise ValueError(f"min_sampling_weight must be > 0, got {rot.min_sampling_weight}")
+                if rot.max_sampling_weight < rot.min_sampling_weight:
+                    raise ValueError(
+                        f"max_sampling_weight ({rot.max_sampling_weight}) must be >= min_sampling_weight ({rot.min_sampling_weight})"
+                    )
+                if rot.weight_rebalance_every < 1:
+                    raise ValueError(f"weight_rebalance_every must be >= 1, got {rot.weight_rebalance_every}")
+                if not (0.0 < rot.weight_ema_alpha <= 1.0):
+                    raise ValueError(f"weight_ema_alpha must be in (0, 1], got {rot.weight_ema_alpha}")
+                if rot.weight_temperature <= 0:
+                    raise ValueError(f"weight_temperature must be > 0, got {rot.weight_temperature}")

@@ -15,6 +15,8 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import math
+import random
 from toolkit.config_modules import (
     DatasetConfig,
     DatasetRotationConfig,
@@ -25,10 +27,17 @@ from toolkit.config_modules import (
     validate_configs,
 )
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
-from toolkit.dataset_rotation import build_rotation_controller_and_sampler
+from toolkit.dataset_rotation import (
+    DatasetRotationController,
+    DatasetRotationState,
+    TimestepBinNormalizer,
+    build_rotation_controller_and_sampler,
+    extract_per_sample_loss_records,
+)
 from toolkit.ema import ExponentialMovingAverage
 from jobs.process.BaseSDTrainProcess import BaseSDTrainProcess
 from extensions_built_in.sd_trainer.DiffusionTrainer import DiffusionTrainer
+from extensions_built_in.sd_trainer.SDTrainer import SDTrainer
 
 
 class DummySD:
@@ -628,6 +637,638 @@ class TestDatasetRotation(unittest.TestCase):
                 legacy_trainer.maybe_rotate_dataset()
             finally:
                 legacy_trainer.thread_pool.shutdown(wait=True)
+
+    def test_phase2_config_validation(self):
+        train_cfg = TrainConfig(pool_datasets=False)
+        model_cfg = ModelConfig(name_or_path="dummy")
+        save_cfg = SaveConfig()
+
+        # Disabled rotation allows arbitrary legacy dicts without validating Phase 2 constraints
+        validate_configs(
+            train_cfg,
+            model_cfg,
+            save_cfg,
+            [
+                DatasetConfig(
+                    folder_path="/tmp/a",
+                    buckets=False,
+                    rotation={"enabled": False, "trigger_mode": "absolute_threshold", "loss_threshold": None},
+                )
+            ],
+        )
+
+        bad_rotations = [
+            {"enabled": True, "trigger_mode": "unknown"},
+            {"enabled": True, "loss_averaging": "median"},
+            {"enabled": True, "num_timestep_bins": 0},
+            {"enabled": True, "timestep_bin_ema_decay": 1.0},
+            {"enabled": True, "timestep_bin_ema_decay": -0.1},
+            {"enabled": True, "window_size": 0},
+            {"enabled": True, "compare_window_size": 0},
+            {"enabled": True, "patience": 0},
+            {"enabled": True, "interval_steps": 0},
+            {"enabled": True, "min_steps_per_shard": -1},
+            {"enabled": True, "warmup_steps": 0},
+            {"enabled": True, "min_steps_per_shard": 20, "max_steps_per_shard": 10},
+            {"enabled": True, "trigger_mode": "absolute_threshold", "loss_threshold": None},
+            {"enabled": True, "ema_alpha": 0.0},
+            {"enabled": True, "ema_alpha": 1.5},
+            {"enabled": True, "max_loss_cv": 0.0},
+            {"enabled": True, "confidence_z": -0.5},
+            {"enabled": True, "dynamic_weight": True, "min_sampling_weight": 0.0},
+            {"enabled": True, "dynamic_weight": True, "min_sampling_weight": 1.5, "max_sampling_weight": 1.0},
+            {"enabled": True, "dynamic_weight": True, "weight_rebalance_every": 0},
+            {"enabled": True, "dynamic_weight": True, "weight_ema_alpha": 0.0},
+            {"enabled": True, "dynamic_weight": True, "weight_temperature": 0.0},
+        ]
+        for bad in bad_rotations:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_configs(
+                        train_cfg,
+                        model_cfg,
+                        save_cfg,
+                        [DatasetConfig(folder_path="/tmp/a", buckets=True, rotation=bad)],
+                    )
+
+        # Valid full Phase 2 config validates cleanly and clones intact
+        valid_cfg = DatasetRotationConfig(
+            enabled=True,
+            trigger_mode="plateau",
+            timestep_normalize=True,
+            num_timestep_bins=12,
+            timestep_bin_ema_decay=0.95,
+            loss_averaging="ema",
+            ema_alpha=0.25,
+            window_size=15,
+            compare_window_size=15,
+            warmup_steps=10,
+            min_improvement=0.01,
+            patience=2,
+            min_steps_per_shard=20,
+            max_steps_per_shard=120,
+            max_loss_cv=0.3,
+            confidence_z=1.0,
+            dynamic_weight=True,
+            weight_rebalance_every=15,
+            min_sampling_weight=0.4,
+            max_sampling_weight=2.5,
+            weight_ema_alpha=0.2,
+            weight_temperature=1.2,
+        )
+        validate_configs(
+            train_cfg,
+            model_cfg,
+            save_cfg,
+            [DatasetConfig(folder_path="/tmp/a", buckets=True, rotation=valid_cfg.__dict__)],
+        )
+        cloned = valid_cfg.clone()
+        self.assertEqual(cloned.confidence_z, 1.0)
+        self.assertTrue(cloned.dynamic_weight)
+        self.assertEqual(cloned.num_timestep_bins, 12)
+
+    def test_timestep_bin_normalization_removes_noise_and_preserves_trend(self):
+        norm = TimestepBinNormalizer(num_bins=10, ema_decay=0.98)
+        rng = random.Random(123)
+
+        # True difficulty factor spans 10x from bin 0 (0.02) to bin 9 (0.20)
+        bin_factors = [0.02 + 0.02 * i for i in range(10)]
+
+        phase1_raw = []
+        phase1_norm = []
+        # Step 0..199: constant true quality (multiplier 1.0) with random timestep sampling
+        for _ in range(200):
+            b = rng.randrange(10)
+            t_norm = (b + 0.5) / 10.0
+            raw = bin_factors[b] * (1.0 + rng.uniform(-0.02, 0.02))
+            phase1_raw.append(raw)
+            phase1_norm.append(norm.normalize_and_update(raw, t_norm))
+
+        # Step 200..319: true 25% learning decay across all timesteps (multiplier 0.75)
+        phase2_raw = []
+        phase2_norm = []
+        for _ in range(120):
+            b = rng.randrange(10)
+            t_norm = (b + 0.5) / 10.0
+            raw = bin_factors[b] * 0.75 * (1.0 + rng.uniform(-0.02, 0.02))
+            phase2_raw.append(raw)
+            phase2_norm.append(norm.normalize_and_update(raw, t_norm))
+
+        tail1_raw = phase1_raw[-80:]
+        tail1_norm = phase1_norm[-80:]
+        mean_raw_1 = sum(tail1_raw) / len(tail1_raw)
+        mean_norm_1 = sum(tail1_norm) / len(tail1_norm)
+        std_raw_1 = math.sqrt(sum((x - mean_raw_1) ** 2 for x in tail1_raw) / len(tail1_raw))
+        std_norm_1 = math.sqrt(sum((x - mean_norm_1) ** 2 for x in tail1_norm) / len(tail1_norm))
+        cv_raw_1 = std_raw_1 / mean_raw_1
+        cv_norm_1 = std_norm_1 / mean_norm_1
+
+        # Timestep normalization cuts cross-timestep variance dramatically (> 4x CV reduction)
+        self.assertLess(cv_norm_1, cv_raw_1 * 0.25)
+
+        # Mean-preserving normalization preserves the true ~25% decline across uniform improvement
+        tail2_norm = phase2_norm[-60:]
+        mean_norm_2 = sum(tail2_norm) / len(tail2_norm)
+        rel_drop = (mean_norm_1 - mean_norm_2) / mean_norm_1
+        self.assertGreater(rel_drop, 0.18)
+        self.assertLess(rel_drop, 0.30)
+
+    def _make_state(self, dataset_id: str, num_shards: int = 3, **rot_kwargs) -> DatasetRotationState:
+        cfg = DatasetRotationConfig(enabled=True, **rot_kwargs)
+        return DatasetRotationState(dataset_id=dataset_id, label=dataset_id, num_shards=num_shards, config=cfg)
+
+    def test_trigger_modes_and_residency_patience_highest_loss(self):
+        # 1. fixed_interval + independent reset + timestep_normalizer preservation
+        s_tony = self._make_state(
+            "tony",
+            num_shards=3,
+            trigger_mode="fixed_interval",
+            interval_steps=3,
+            timestep_normalize=True,
+            num_timestep_bins=5,
+        )
+        s_jim = self._make_state("jim", num_shards=3, trigger_mode="manual")
+        ctrl = DatasetRotationController({"tony": s_tony, "jim": s_jim}, seed=42)
+
+        for step in range(1, 4):
+            ctrl.record_step(
+                [],
+                step=step,
+                loss_records=[
+                    {"dataset_id": "tony", "shard_id": 0, "raw_loss": 0.2, "timestep_norm": 0.1 * step},
+                    {"dataset_id": "jim", "shard_id": 0, "raw_loss": 0.4, "timestep_norm": 0.5},
+                ],
+            )
+        triggers = ctrl.evaluate_auto_rotations()
+        self.assertEqual(triggers, [("tony", "auto:fixed_interval")])
+        # Save bin counts before rotating tony
+        tony_bin_counts_before = list(s_tony.timestep_normalizer.bin_counts)
+        ctrl.rotate(target="tony", step=3, reason="auto:fixed_interval")
+        self.assertEqual(s_tony.active_shard, 1)
+        self.assertEqual(s_tony.steps_in_shard, 0)
+        self.assertEqual(s_tony.shard_raw_losses, [])
+        self.assertEqual(s_tony.timestep_normalizer.bin_counts, tony_bin_counts_before)
+        # Jim remained completely untouched
+        self.assertEqual(s_jim.active_shard, 0)
+        self.assertEqual(s_jim.steps_in_shard, 3)
+        self.assertEqual(len(s_jim.shard_raw_losses), 3)
+
+        # 2. plateau + min_steps_per_shard + patience non-advancement when another dataset steps
+        s_plat = self._make_state(
+            "plat",
+            num_shards=3,
+            trigger_mode="plateau",
+            timestep_normalize=False,
+            window_size=3,
+            compare_window_size=3,
+            min_improvement=0.05,
+            min_steps_per_shard=8,
+            patience=2,
+        )
+        s_other = self._make_state("other", num_shards=3, trigger_mode="manual")
+        ctrl_p = DatasetRotationController({"plat": s_plat, "other": s_other})
+
+        # Steps 1..7: below min_steps_per_shard even though values are flat -> no trigger, no patience
+        for step in range(1, 8):
+            ctrl_p.record_step(
+                [],
+                step=step,
+                loss_records=[{"dataset_id": "plat", "shard_id": 0, "raw_loss": 0.50}],
+            )
+            self.assertEqual(ctrl_p.evaluate_auto_rotations(), [])
+        self.assertEqual(s_plat.patience_hits, 0)
+
+        # Step 8: meets min_steps_per_shard & flat -> patience 1/2
+        ctrl_p.record_step([], step=8, loss_records=[{"dataset_id": "plat", "shard_id": 0, "raw_loss": 0.50}])
+        self.assertEqual(ctrl_p.evaluate_auto_rotations(), [])
+        self.assertEqual(s_plat.patience_hits, 1)
+
+        # Steps 9..11: only "other" steps -> plat's patience must NOT advance
+        for step in range(9, 12):
+            ctrl_p.record_step([], step=step, loss_records=[{"dataset_id": "other", "shard_id": 0, "raw_loss": 0.30}])
+            self.assertEqual(ctrl_p.evaluate_auto_rotations(), [])
+            self.assertEqual(s_plat.patience_hits, 1)
+
+        # Step 12: plat steps again & still flat -> patience 2/2 -> fires auto:plateau
+        ctrl_p.record_step([], step=12, loss_records=[{"dataset_id": "plat", "shard_id": 0, "raw_loss": 0.50}])
+        self.assertEqual(ctrl_p.evaluate_auto_rotations(), [("plat", "auto:plateau")])
+
+        # 3. slope trigger
+        s_slope = self._make_state(
+            "slope_ds",
+            num_shards=2,
+            trigger_mode="slope",
+            timestep_normalize=False,
+            window_size=5,
+            min_slope=0.005,
+            min_steps_per_shard=5,
+            patience=1,
+        )
+        ctrl_s = DatasetRotationController({"slope_ds": s_slope})
+        for step, val in enumerate([0.50, 0.45, 0.40, 0.35, 0.30], start=1):
+            ctrl_s.record_step([], step=step, loss_records=[{"dataset_id": "slope_ds", "shard_id": 0, "raw_loss": val}])
+            self.assertEqual(ctrl_s.evaluate_auto_rotations(), [])
+        # Flatten out -> slope becomes ~0 > -0.005
+        for step in range(6, 11):
+            ctrl_s.record_step([], step=step, loss_records=[{"dataset_id": "slope_ds", "shard_id": 0, "raw_loss": 0.30}])
+            res = ctrl_s.evaluate_auto_rotations()
+        self.assertEqual(res, [("slope_ds", "auto:slope")])
+
+        # 4. relative_drop trigger
+        s_rel = self._make_state(
+            "rel_ds",
+            num_shards=2,
+            trigger_mode="relative_drop",
+            timestep_normalize=False,
+            loss_averaging="sma",
+            window_size=3,
+            warmup_steps=3,
+            decline_threshold=0.20,
+            min_steps_per_shard=4,
+            patience=1,
+        )
+        ctrl_r = DatasetRotationController({"rel_ds": s_rel})
+        for step in range(1, 4):
+            ctrl_r.record_step([], step=step, loss_records=[{"dataset_id": "rel_ds", "shard_id": 0, "raw_loss": 1.0}])
+            self.assertEqual(ctrl_r.evaluate_auto_rotations(), [])
+        for step in range(4, 7):
+            ctrl_r.record_step([], step=step, loss_records=[{"dataset_id": "rel_ds", "shard_id": 0, "raw_loss": 0.70}])
+            res = ctrl_r.evaluate_auto_rotations()
+        self.assertEqual(res, [("rel_ds", "auto:relative_drop")])
+
+        # 5. absolute_threshold trigger + highest_last_loss ordering
+        s_abs = self._make_state(
+            "abs_ds",
+            num_shards=3,
+            trigger_mode="absolute_threshold",
+            rotation_order="highest_last_loss",
+            timestep_normalize=False,
+            loss_averaging="sma",
+            window_size=3,
+            loss_threshold=0.20,
+            min_steps_per_shard=3,
+            patience=1,
+        )
+        ctrl_a = DatasetRotationController({"abs_ds": s_abs})
+        # Manually seed losses on shards 1 & 2, verify shard 0 drops below threshold
+        for step in range(1, 4):
+            ctrl_a.record_step([], step=step, loss_records=[{"dataset_id": "abs_ds", "shard_id": 0, "raw_loss": 0.15}])
+            res = ctrl_a.evaluate_auto_rotations()
+        self.assertEqual(res, [("abs_ds", "auto:absolute_threshold")])
+        # Unvisited shards 1 & 2 get visited first; then set losses & verify highest_last_loss picks highest
+        ctrl_a.rotate("abs_ds", step=3, reason="auto:absolute_threshold")
+        self.assertEqual(s_abs.active_shard, 1)
+        s_abs.last_shard_losses = {0: 0.15, 1: 0.42, 2: 0.25}
+        ctrl_a.rotate("abs_ds", step=4, reason="manual")
+        self.assertEqual(s_abs.active_shard, 2)  # unvisited shard 2 comes first, then:
+        ctrl_a.rotate("abs_ds", step=5, reason="manual")
+        self.assertEqual(s_abs.active_shard, 1)  # 0.42 > 0.15
+
+    def test_variance_and_confidence_gating(self):
+        # High-noise flat series should be suppressed by max_loss_cv and confidence_z,
+        # fire once both compare+current windows settle, and always respect max_steps_per_shard cap.
+        s_noisy = self._make_state(
+            "noisy",
+            num_shards=2,
+            trigger_mode="plateau",
+            timestep_normalize=False,
+            window_size=4,
+            compare_window_size=4,
+            min_improvement=0.05,
+            min_steps_per_shard=6,
+            max_steps_per_shard=20,
+            patience=1,
+            max_loss_cv=0.15,
+            confidence_z=1.5,
+        )
+        ctrl = DatasetRotationController({"noisy": s_noisy})
+
+        noisy_vals = [0.20, 0.80, 0.25, 0.75, 0.20, 0.80, 0.25, 0.75]
+        for step, val in enumerate(noisy_vals, start=1):
+            ctrl.record_step([], step=step, loss_records=[{"dataset_id": "noisy", "shard_id": 0, "raw_loss": val}])
+            self.assertEqual(ctrl.evaluate_auto_rotations(), [])
+
+        # At steps 9..12 curr is flat (CV=0) but prev still holds noisy_vals, so confidence_z=1.5 suppresses trigger
+        for step in range(9, 13):
+            ctrl.record_step([], step=step, loss_records=[{"dataset_id": "noisy", "shard_id": 0, "raw_loss": 0.50}])
+            self.assertEqual(ctrl.evaluate_auto_rotations(), [])
+
+        # Once prev+curr both contain settled low-variance values (step 16), plateau triggers cleanly
+        res = []
+        for step in range(13, 17):
+            ctrl.record_step([], step=step, loss_records=[{"dataset_id": "noisy", "shard_id": 0, "raw_loss": 0.50}])
+            res = ctrl.evaluate_auto_rotations()
+        self.assertEqual(res, [("noisy", "auto:plateau")])
+
+        # max_steps_per_shard acts as hard safety cap even under continuous extreme noise
+        ctrl.rotate("noisy", step=16, reason="auto:plateau")
+        for step in range(17, 37):
+            val = 0.10 if step % 2 == 0 else 0.90
+            ctrl.record_step([], step=step, loss_records=[{"dataset_id": "noisy", "shard_id": 1, "raw_loss": val}])
+            res = ctrl.evaluate_auto_rotations()
+            if step < 36:
+                self.assertEqual(res, [])
+            else:
+                self.assertEqual(res, [("noisy", "auto:max_steps_per_shard")])
+
+    def test_sdtrainer_calculate_loss_per_sample_provenance_mixed_reg_and_oom(self):
+        cfg_tony = DatasetConfig(
+            folder_path="/tmp/tony",
+            rotation_dataset_id="tony",
+            buckets=True,
+            rotation={"enabled": True, "trigger_mode": "manual"},
+        )
+        cfg_jim = DatasetConfig(
+            folder_path="/tmp/jim",
+            rotation_dataset_id="jim",
+            buckets=True,
+            rotation={"enabled": True, "trigger_mode": "manual"},
+        )
+        state_tony = DatasetRotationState("tony", "tony", 2, cfg_tony.rotation)
+        state_jim = DatasetRotationState("jim", "jim", 2, cfg_jim.rotation)
+        state_jim.active_shard = 1
+        ctrl = DatasetRotationController({"tony": state_tony, "jim": state_jim})
+
+        trainer = SDTrainer.__new__(SDTrainer)
+        trainer.device_torch = torch.device("cpu")
+        trainer.train_config = TrainConfig(
+            dtype="fp32",
+            loss_target="noise",
+            loss_type="mse",
+            inverted_mask_prior=True,
+            inverted_mask_prior_multiplier=10.0,
+        )
+        trainer.sd = SimpleNamespace(
+            is_flow_matching=True,
+            prediction_type="epsilon",
+            noise_scheduler=SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000)),
+            scale_loss=lambda l: l,
+        )
+        trainer.dfe = None
+        trainer.adapter = None
+        trainer.additional_logs = {}
+        trainer.dataset_rotation_controller = ctrl
+        trainer._pending_rotation_loss_records = []
+
+        # Mixed 4-sample batch: [tony(s0), jim(s1), tony(s0), jim(s0 - stale!)]
+        def make_fi(ds_id, shard_id, cfg, mult=1.0, is_reg=False):
+            return SimpleNamespace(
+                is_reg=is_reg,
+                loss_multiplier=mult,
+                rotation_dataset_id=ds_id,
+                shard_id=shard_id,
+                num_rotation_shards=2,
+                dataset_config=cfg,
+            )
+
+        file_items = [
+            make_fi("tony", 0, cfg_tony, mult=1.0),
+            make_fi("jim", 1, cfg_jim, mult=2.0),
+            make_fi("tony", 0, cfg_tony, mult=1.0),
+            make_fi("jim", 0, cfg_jim, mult=1.0),  # stale shard (active is 1)
+        ]
+        batch = SimpleNamespace(
+            file_items=file_items,
+            loss_multiplier_list=[fi.loss_multiplier for fi in file_items],
+            get_is_reg_list=lambda: [fi.is_reg for fi in file_items],
+            mask_tensor=torch.full((4, 1, 8, 8), 0.5),
+            latents=torch.zeros((4, 4, 8, 8)),
+            tensor=torch.zeros((4, 3, 8, 8)),
+        )
+        noise = torch.zeros((4, 4, 8, 8))
+        # Per-sample target = noise - latents = 0; choose pred values so MSE^2 is [1.0, 4.0, 9.0, 16.0]
+        noise_pred = torch.tensor([1.0, 2.0, 3.0, 4.0]).view(4, 1, 1, 1).expand(4, 4, 8, 8).clone().requires_grad_(True)
+        noisy_latents = torch.zeros((4, 4, 8, 8))
+        prior_pred = torch.full((4, 4, 8, 8), 5.0)  # huge prior_loss added only AFTER capture hook
+        timesteps = torch.tensor([100.0, 300.0, 500.0, 700.0])
+
+        total_loss = trainer.calculate_loss(
+            noise_pred=noise_pred,
+            noise=noise,
+            noisy_latents=noisy_latents,
+            timesteps=timesteps,
+            batch=batch,
+            mask_multiplier=1.0,
+            prior_pred=prior_pred,
+        )
+        # Total returned loss includes huge prior_loss (>= 10), proving capture happened BEFORE prior_loss & mean
+        self.assertGreater(total_loss.item(), 10.0)
+        self.assertEqual(len(trainer._pending_rotation_loss_records), 4)
+        self.assertAlmostEqual(trainer._pending_rotation_loss_records[0]["raw_loss"], 1.0, places=5)
+        self.assertAlmostEqual(trainer._pending_rotation_loss_records[1]["raw_loss"], 8.0, places=5)  # 2^2 * mult 2.0
+        self.assertAlmostEqual(trainer._pending_rotation_loss_records[2]["raw_loss"], 9.0, places=5)
+        self.assertAlmostEqual(trainer._pending_rotation_loss_records[1]["timestep_norm"], 0.3, places=5)
+
+        # Feed into record_step -> stale sample (jim shard 0) must be excluded, tony=(1+9)/2=5.0, jim=8.0
+        ctrl.record_step([batch], step=1, loss_records=trainer._pending_rotation_loss_records)
+        trainer._pending_rotation_loss_records.clear()
+        self.assertAlmostEqual(state_tony.last_raw_loss, 5.0, places=5)
+        self.assertAlmostEqual(state_jim.last_raw_loss, 8.0, places=5)
+
+        # Test single_item_batching slice with broadcast loss_multiplier & reg exclusion & OOM discard
+        recs_sub = extract_per_sample_loss_records(
+            torch.tensor([1.0, 2.0, 3.0, 4.0]),
+            batch,
+            timesteps=torch.tensor([300.0]),
+            num_train_timesteps=1000.0,
+            item_indices=[1],
+        )
+        self.assertEqual(len(recs_sub), 1)
+        self.assertEqual(recs_sub[0]["dataset_id"], "jim")
+        self.assertAlmostEqual(recs_sub[0]["raw_loss"], 2.0, places=5)
+        self.assertAlmostEqual(recs_sub[0]["timestep_norm"], 0.3, places=5)
+
+        reg_fi = make_fi("tony", 0, cfg_tony, is_reg=True)
+        reg_batch = SimpleNamespace(
+            file_items=[reg_fi],
+            loss_multiplier_list=[1.0],
+            get_is_reg_list=lambda: [True],
+            mask_tensor=None,
+            latents=torch.zeros((1, 4, 8, 8)),
+            tensor=torch.zeros((1, 3, 8, 8)),
+        )
+        trainer._pending_rotation_loss_records = []
+        trainer.train_config.inverted_mask_prior = False
+        trainer.calculate_loss(
+            noise_pred=torch.ones((1, 4, 8, 8)),
+            noise=torch.zeros((1, 4, 8, 8)),
+            noisy_latents=torch.zeros((1, 4, 8, 8)),
+            timesteps=torch.tensor([200.0]),
+            batch=reg_batch,
+        )
+        self.assertEqual(trainer._pending_rotation_loss_records, [])
+
+    def test_dynamic_sampling_weight_rebalancing_and_checkpoint_resume(self):
+        rot_a = dict(
+            trigger_mode="manual",
+            timestep_normalize=False,
+            warmup_steps=3,
+            window_size=3,
+            dynamic_weight=True,
+            weight_rebalance_every=4,
+            min_sampling_weight=0.5,
+            max_sampling_weight=2.0,
+            weight_ema_alpha=0.5,
+            weight_temperature=1.0,
+        )
+        s_a = self._make_state("ds_a", num_shards=2, **rot_a)
+        s_b = self._make_state("ds_b", num_shards=2, **rot_a)
+        ctrl = DatasetRotationController({"ds_a": s_a, "ds_b": s_b})
+
+        # Step 1..3: ds_a baseline ~ 0.80, ds_b baseline ~ 0.20 (4x raw difference, equal drift=1.0)
+        for step in range(1, 4):
+            ctrl.record_step(
+                [],
+                step=step,
+                loss_records=[
+                    {"dataset_id": "ds_a", "shard_id": 0, "raw_loss": 0.80},
+                    {"dataset_id": "ds_b", "shard_id": 0, "raw_loss": 0.20},
+                ],
+            )
+        # Step 4: both still at 1.0x baseline -> weights must remain ~1.0 despite 4x raw loss diff
+        ctrl.record_step(
+            [],
+            step=4,
+            loss_records=[
+                {"dataset_id": "ds_a", "shard_id": 0, "raw_loss": 0.80},
+                {"dataset_id": "ds_b", "shard_id": 0, "raw_loss": 0.20},
+            ],
+        )
+        ctrl.rebalance_sampling_weights(step=4)
+        self.assertAlmostEqual(s_a.sampling_weight, 1.0, places=5)
+        self.assertAlmostEqual(s_b.sampling_weight, 1.0, places=5)
+
+        # Steps 5..12: ds_a drops nicely (0.40 = 0.5x baseline) while ds_b drifts up (0.30 = 1.5x baseline)
+        for step in range(5, 13):
+            ctrl.record_step(
+                [],
+                step=step,
+                loss_records=[
+                    {"dataset_id": "ds_a", "shard_id": 0, "raw_loss": 0.40},
+                    {"dataset_id": "ds_b", "shard_id": 0, "raw_loss": 0.30},
+                ],
+            )
+        events = ctrl.rebalance_sampling_weights(step=12)
+        self.assertGreater(len(events), 0)
+        self.assertGreater(s_b.sampling_weight, 1.0)
+        self.assertLess(s_a.sampling_weight, 1.0)
+        self.assertGreaterEqual(s_a.sampling_weight, 0.5)
+        self.assertLessEqual(s_b.sampling_weight, 2.0)
+
+        # Now ds_b recovers cleanly back down while ds_a stays steady -> ds_b weight relaxes back down
+        prev_b_w = s_b.sampling_weight
+        for step in range(13, 21):
+            ctrl.record_step(
+                [],
+                step=step,
+                loss_records=[
+                    {"dataset_id": "ds_a", "shard_id": 0, "raw_loss": 0.40},
+                    {"dataset_id": "ds_b", "shard_id": 0, "raw_loss": 0.08},
+                ],
+            )
+        ctrl.rebalance_sampling_weights(step=20)
+        self.assertLess(s_b.sampling_weight, prev_b_w)
+
+        # Checkpoint v2 YAML round-trip + v1 backward compatibility
+        saved = yaml.safe_load(yaml.safe_dump(ctrl.state_dict()))
+        self.assertEqual(saved["version"], 2)
+        s_a2 = self._make_state("ds_a", num_shards=2, **rot_a)
+        s_b2 = self._make_state("ds_b", num_shards=2, **rot_a)
+        ctrl2 = DatasetRotationController({"ds_a": s_a2, "ds_b": s_b2})
+        ctrl2.load_state_dict(saved)
+        self.assertAlmostEqual(s_a2.dataset_baseline_loss, s_a.dataset_baseline_loss, places=6)
+        self.assertAlmostEqual(s_b2.sampling_weight, s_b.sampling_weight, places=6)
+        self.assertEqual(ctrl2.last_rebalance_step, 20)
+
+        # Phase 1 v1 payload compatibility
+        ctrl3 = DatasetRotationController({"ds_a": self._make_state("ds_a", num_shards=2, **rot_a)})
+        ctrl3.load_state_dict({
+            "version": 1,
+            "datasets": {"ds_a": {"active_shard": 1, "steps_in_shard": 7, "switch_count": 1, "sampling_weight": 1.25}},
+        })
+        self.assertEqual(ctrl3.states["ds_a"].active_shard, 1)
+        self.assertEqual(ctrl3.states["ds_a"].steps_in_shard, 7)
+        self.assertAlmostEqual(ctrl3.states["ds_a"].sampling_weight, 1.25, places=6)
+
+    def test_end_step_hook_manual_beats_auto_and_ui_sync(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_a = self._make_state("tony", num_shards=3, trigger_mode="fixed_interval", interval_steps=2, timestep_normalize=False)
+            s_b = self._make_state("jim", num_shards=3, trigger_mode="fixed_interval", interval_steps=2, timestep_normalize=False)
+            ctrl = DatasetRotationController({"tony": s_a, "jim": s_b})
+
+            db_path = os.path.join(tmpdir, "aitk.db")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE Job (
+                        id TEXT PRIMARY KEY,
+                        stop INTEGER DEFAULT 0,
+                        return_to_queue INTEGER DEFAULT 0,
+                        save_now INTEGER DEFAULT 0,
+                        sample_now INTEGER DEFAULT 0,
+                        step INTEGER DEFAULT 0,
+                        rotate_dataset_now TEXT DEFAULT '',
+                        rotation_state TEXT DEFAULT ''
+                    )
+                    """
+                )
+                conn.execute("INSERT INTO Job (id, rotate_dataset_now) VALUES (?, ?)", ("job-2", "tony"))
+                conn.commit()
+
+            trainer = DiffusionTrainer.__new__(DiffusionTrainer)
+            trainer.sqlite_db_path = db_path
+            trainer.job_id = "job-2"
+            trainer.is_ui_trainer = True
+            trainer.is_stopping = False
+            trainer.accelerator = SimpleNamespace(is_main_process=True)
+            trainer.thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            trainer._async_tasks = []
+            trainer.progress_bar = None
+            trainer.step_num = 2
+            trainer.save_root = tmpdir
+            trainer.dataset_rotation_controller = ctrl
+            trainer._rotation_ui_dirty = False
+            trainer._job_columns_cache = None
+            trainer._last_step_update = 1e12  # skip throttled step SQLite write during unit test
+
+            try:
+                # Both tony and jim reach interval_steps=2; manual request is queued for tony
+                for step in (1, 2):
+                    ctrl.record_step(
+                        [],
+                        step=step,
+                        loss_records=[
+                            {"dataset_id": "tony", "shard_id": 0, "raw_loss": 0.4},
+                            {"dataset_id": "jim", "shard_id": 0, "raw_loss": 0.4},
+                        ],
+                    )
+
+                # While accumulating gradients, neither manual nor auto rotation may fire
+                trainer.is_grad_accumulation_step = True
+                trainer.end_step_hook()
+                self.assertEqual(s_a.active_shard, 0)
+                self.assertEqual(s_b.active_shard, 0)
+
+                # At optimizer step boundary: tony rotates ONCE via ui_manual (NOT twice!), jim auto-rotates via fixed_interval
+                trainer.is_grad_accumulation_step = False
+                trainer.end_step_hook()
+                self.assertEqual(s_a.active_shard, 1)
+                self.assertEqual(s_a.switch_count, 1)
+                self.assertEqual(s_b.active_shard, 1)
+                self.assertEqual(s_b.switch_count, 1)
+
+                with sqlite3.connect(db_path) as conn:
+                    req, state_json = conn.execute(
+                        "SELECT rotate_dataset_now, rotation_state FROM Job WHERE id = ?",
+                        ("job-2",),
+                    ).fetchone()
+                self.assertEqual(req, "")
+                parsed = json.loads(state_json)
+                self.assertEqual(parsed["tony"]["active_shard"], 1)
+                self.assertEqual(parsed["jim"]["active_shard"], 1)
+                self.assertEqual(parsed["jim"]["trigger_mode"], "fixed_interval")
+            finally:
+                trainer.thread_pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

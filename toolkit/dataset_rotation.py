@@ -15,6 +15,205 @@ if TYPE_CHECKING:
     from toolkit.lazy_file_list import LazyFileList
 
 
+def _mean(vals: List[float]) -> float:
+    return sum(vals) / len(vals)
+
+
+def _sample_var(vals: List[float]) -> float:
+    n = len(vals)
+    if n < 2:
+        return 0.0
+    m = _mean(vals)
+    return sum((v - m) ** 2 for v in vals) / (n - 1)
+
+
+def _ols_slope_and_se(vals: List[float]) -> Tuple[float, float]:
+    n = len(vals)
+    if n < 2:
+        return 0.0, 0.0
+    mean_x = 0.5 * (n - 1)
+    mean_y = _mean(vals)
+    sxx = 0.0
+    sxy = 0.0
+    for i, y in enumerate(vals):
+        dx = i - mean_x
+        sxx += dx * dx
+        sxy += dx * (y - mean_y)
+    if sxx <= 1e-12:
+        return 0.0, 0.0
+    beta = sxy / sxx
+    if n < 3:
+        return beta, 0.0
+    sse = sum((y - (mean_y + beta * (i - mean_x))) ** 2 for i, y in enumerate(vals))
+    se_beta = math.sqrt(max(0.0, (sse / (n - 2)) / sxx))
+    return beta, se_beta
+
+
+def extract_per_sample_loss_records(
+    per_sample_loss,
+    batch: Optional['DataLoaderBatchDTO'],
+    timesteps=None,
+    num_train_timesteps: float = 1000.0,
+    item_indices: Optional[List[int]] = None,
+) -> List[dict]:
+    """Detach per-sample reconstruction losses on CPU and pair them with dataset provenance."""
+    if per_sample_loss is None or batch is None:
+        return []
+
+    if hasattr(per_sample_loss, 'detach'):
+        vals = [float(v) for v in per_sample_loss.detach().float().reshape(-1).cpu().tolist()]
+    elif isinstance(per_sample_loss, (list, tuple)):
+        vals = [float(v) for v in per_sample_loss]
+    else:
+        vals = [float(per_sample_loss)]
+
+    if not vals:
+        return []
+
+    all_items = getattr(batch, 'file_items', None)
+    if all_items and item_indices is not None:
+        if len(item_indices) == 1 and len(vals) == len(all_items) and len(vals) > 1:
+            sub_i = item_indices[0]
+            if 0 <= sub_i < len(all_items):
+                vals = [vals[sub_i]]
+                file_items = [all_items[sub_i]]
+            else:
+                file_items = []
+        else:
+            file_items = [all_items[i] for i in item_indices if 0 <= i < len(all_items)]
+    elif all_items:
+        file_items = list(all_items)
+    else:
+        file_items = []
+
+    scale = max(float(num_train_timesteps or 1000.0), 1.0)
+    t_norms: List[Optional[float]] = [None] * len(vals)
+    if timesteps is not None:
+        if hasattr(timesteps, 'detach'):
+            t_raw = [float(v) for v in timesteps.detach().float().reshape(-1).cpu().tolist()]
+        elif isinstance(timesteps, (list, tuple)):
+            t_raw = [float(v) for v in timesteps]
+        else:
+            t_raw = [float(timesteps)]
+        if len(t_raw) == len(vals):
+            for idx, tv in enumerate(t_raw):
+                if math.isfinite(tv):
+                    t_norms[idx] = min(1.0, max(0.0, tv / scale))
+        elif len(t_raw) == 1 and math.isfinite(t_raw[0]):
+            tn = min(1.0, max(0.0, t_raw[0] / scale))
+            t_norms = [tn] * len(vals)
+
+    records: List[dict] = []
+    if file_items and len(file_items) == len(vals):
+        for idx, fi in enumerate(file_items):
+            val = vals[idx]
+            if not math.isfinite(val):
+                continue
+            if getattr(fi, 'is_reg', False):
+                continue
+            dataset_id = getattr(fi, 'rotation_dataset_id', None)
+            if not dataset_id:
+                continue
+            records.append({
+                'dataset_id': dataset_id,
+                'shard_id': getattr(fi, 'shard_id', None),
+                'num_rotation_shards': getattr(fi, 'num_rotation_shards', None),
+                'raw_loss': val,
+                'timestep_norm': t_norms[idx],
+            })
+        return records
+
+    if getattr(batch, 'is_reg', False) or (all_items and any(getattr(fi, 'is_reg', False) for fi in all_items)):
+        return []
+
+    dataset_id = getattr(batch, 'rotation_dataset_id', None)
+    if not dataset_id:
+        return []
+    shard_id = getattr(batch, 'shard_id', None)
+    num_rotation_shards = getattr(all_items[0], 'num_rotation_shards', None) if all_items else None
+    for idx, val in enumerate(vals):
+        if not math.isfinite(val):
+            continue
+        records.append({
+            'dataset_id': dataset_id,
+            'shard_id': shard_id,
+            'num_rotation_shards': num_rotation_shards,
+            'raw_loss': val,
+            'timestep_norm': t_norms[idx],
+        })
+    return records
+
+
+class TimestepBinNormalizer:
+    """Mean-preserving per-dataset, per-timestep-bin loss normalizer.
+
+    Persists across shard switches so learned timestep difficulty profiles carry
+    immediately into newly activated shards without masking uniform improvement.
+    """
+
+    def __init__(
+        self,
+        num_bins: int = 10,
+        ema_decay: float = 0.98,
+        min_scale: float = 0.05,
+        max_scale: float = 20.0,
+    ):
+        self.num_bins: int = max(1, int(num_bins))
+        self.ema_decay: float = float(ema_decay)
+        self.min_scale: float = float(min_scale)
+        self.max_scale: float = float(max_scale)
+        self.bin_means: List[Optional[float]] = [None] * self.num_bins
+        self.bin_counts: List[int] = [0] * self.num_bins
+
+    def normalize_and_update(self, raw_loss: float, timestep_norm: Optional[float]) -> float:
+        raw_val = float(raw_loss)
+        if not math.isfinite(raw_val) or timestep_norm is None or self.num_bins <= 1:
+            return raw_val
+        tn = float(timestep_norm)
+        if not math.isfinite(tn):
+            return raw_val
+        t_clamped = min(1.0, max(0.0, tn))
+        b = min(self.num_bins - 1, max(0, int(t_clamped * self.num_bins)))
+
+        populated = [m for m in self.bin_means if m is not None and m > 0.0]
+        cur_bin = self.bin_means[b]
+        if cur_bin is not None and cur_bin > 0.0 and len(populated) >= 2:
+            global_mean = max(sum(populated) / len(populated), 1e-8)
+            scale = max(self.min_scale, min(self.max_scale, cur_bin / global_mean))
+            norm_loss = raw_val / scale
+        else:
+            norm_loss = raw_val
+
+        self.bin_counts[b] += 1
+        if self.bin_means[b] is None:
+            self.bin_means[b] = raw_val
+        else:
+            alpha = max(1.0 - self.ema_decay, 1.0 / self.bin_counts[b])
+            self.bin_means[b] = (1.0 - alpha) * float(self.bin_means[b]) + alpha * raw_val
+
+        return norm_loss
+
+    def state_dict(self) -> dict:
+        return {
+            'num_bins': self.num_bins,
+            'ema_decay': self.ema_decay,
+            'bin_means': [float(m) if m is not None else None for m in self.bin_means],
+            'bin_counts': [int(c) for c in self.bin_counts],
+        }
+
+    def load_state_dict(self, state: Optional[dict]) -> None:
+        if not state or not isinstance(state, dict):
+            return
+        if int(state.get('num_bins', self.num_bins)) != self.num_bins:
+            return
+        bin_means = state.get('bin_means')
+        bin_counts = state.get('bin_counts')
+        if isinstance(bin_means, list) and len(bin_means) == self.num_bins:
+            self.bin_means = [float(m) if m is not None else None for m in bin_means]
+        if isinstance(bin_counts, list) and len(bin_counts) == self.num_bins:
+            self.bin_counts = [int(c) for c in bin_counts]
+
+
 def partition_file_list_to_shards(
     file_list: 'LazyFileList',
     rotation_config: DatasetRotationConfig,
@@ -157,7 +356,7 @@ def build_sharded_batch_indices(
 
 
 class DatasetRotationState:
-    """Tracks independent rotation state for one logical dataset (across its resolutions)."""
+    """Tracks independent rotation state and loss accounting for one logical dataset."""
 
     def __init__(
         self,
@@ -174,16 +373,237 @@ class DatasetRotationState:
         self.steps_in_shard: int = 0
         self.switch_count: int = 0
         self.last_switch_step: int = 0
+        self.base_sampling_weight: float = float(config.sampling_weight)
         self.sampling_weight: float = float(config.sampling_weight)
         self.rotation_order: str = str(config.rotation_order)
         self.strict_stale_drop: bool = bool(config.strict_stale_drop)
-        # Phase 2 placeholders preserved cleanly across reset/serialization
+
+        self._max_history: int = max(
+            int(config.window_size) + int(config.compare_window_size),
+            int(config.warmup_steps),
+            64,
+        ) * 2
+
+        # Persistent dataset-level state (survives shard switches)
+        self.timestep_normalizer: TimestepBinNormalizer = TimestepBinNormalizer(
+            num_bins=config.num_timestep_bins,
+            ema_decay=config.timestep_bin_ema_decay,
+        )
+        self.dataset_baseline_loss: Optional[float] = None
+        self.dataset_warmup_sum: float = 0.0
+        self.dataset_warmup_count: int = 0
+        self.dataset_ema_loss: Optional[float] = None
         self.last_shard_losses: Dict[int, float] = {}
 
-    def reset_shard_stats(self, step: int) -> None:
+        # Shard-local state (reset on shard switch)
+        self.shard_raw_losses: List[float] = []
+        self.shard_norm_losses: List[float] = []
+        self.shard_ema_loss: Optional[float] = None
+        self.shard_baseline_loss: Optional[float] = None
+        self.shard_warmup_sum: float = 0.0
+        self.shard_warmup_count: int = 0
+        self.patience_hits: int = 0
+        self.last_raw_loss: Optional[float] = None
+        self.last_norm_loss: Optional[float] = None
+        self.last_rolling_loss: Optional[float] = None
+        self.last_slope: Optional[float] = None
+        self.last_cv: Optional[float] = None
+        self._updated_since_eval: bool = False
+
+    def _clear_shard_local_stats(self) -> None:
         self.steps_in_shard = 0
+        self.shard_raw_losses = []
+        self.shard_norm_losses = []
+        self.shard_ema_loss = None
+        self.shard_baseline_loss = None
+        self.shard_warmup_sum = 0.0
+        self.shard_warmup_count = 0
+        self.patience_hits = 0
+        self.last_raw_loss = None
+        self.last_norm_loss = None
+        self.last_rolling_loss = None
+        self.last_slope = None
+        self.last_cv = None
+        self._updated_since_eval = False
+
+    def reset_shard_stats(self, step: int) -> None:
+        self._clear_shard_local_stats()
         self.last_switch_step = int(step)
         self.switch_count += 1
+
+    def record_loss_samples(self, samples: List[Tuple[float, Optional[float]]]) -> None:
+        valid = [(float(r), t) for r, t in samples if math.isfinite(float(r))]
+        if not valid:
+            return
+
+        raw_vals = [r for r, _ in valid]
+        if self.config.timestep_normalize:
+            norm_vals = [self.timestep_normalizer.normalize_and_update(r, t) for r, t in valid]
+        else:
+            norm_vals = list(raw_vals)
+
+        mean_raw = _mean(raw_vals)
+        mean_norm = _mean(norm_vals)
+
+        self.shard_raw_losses.append(mean_raw)
+        if len(self.shard_raw_losses) > self._max_history:
+            del self.shard_raw_losses[:-self._max_history]
+
+        self.shard_norm_losses.append(mean_norm)
+        if len(self.shard_norm_losses) > self._max_history:
+            del self.shard_norm_losses[:-self._max_history]
+
+        active_val = mean_norm if self.config.timestep_normalize else mean_raw
+        if self.config.ema_alpha is not None:
+            alpha = float(self.config.ema_alpha)
+        else:
+            alpha = 2.0 / (max(1, int(self.config.window_size)) + 1.0)
+
+        self.shard_ema_loss = (
+            active_val if self.shard_ema_loss is None
+            else (1.0 - alpha) * self.shard_ema_loss + alpha * active_val
+        )
+        self.dataset_ema_loss = (
+            active_val if self.dataset_ema_loss is None
+            else (1.0 - alpha) * self.dataset_ema_loss + alpha * active_val
+        )
+
+        warmup_target = max(1, int(self.config.warmup_steps))
+        if self.shard_baseline_loss is None:
+            self.shard_warmup_sum += active_val
+            self.shard_warmup_count += 1
+            if self.shard_warmup_count >= warmup_target:
+                self.shard_baseline_loss = self.shard_warmup_sum / self.shard_warmup_count
+
+        if self.dataset_baseline_loss is None:
+            self.dataset_warmup_sum += active_val
+            self.dataset_warmup_count += 1
+            if self.dataset_warmup_count >= warmup_target:
+                self.dataset_baseline_loss = self.dataset_warmup_sum / self.dataset_warmup_count
+
+        series = self.shard_norm_losses if self.config.timestep_normalize else self.shard_raw_losses
+        w = max(1, int(self.config.window_size))
+        recent = series[-w:]
+
+        self.last_raw_loss = mean_raw
+        self.last_norm_loss = mean_norm
+        if self.config.loss_averaging == 'ema':
+            self.last_rolling_loss = self.shard_ema_loss
+        else:
+            self.last_rolling_loss = _mean(recent)
+
+        if len(recent) >= 2:
+            slope, _ = _ols_slope_and_se(recent)
+            self.last_slope = slope
+            recent_mean = _mean(recent)
+            recent_std = math.sqrt(_sample_var(recent))
+            self.last_cv = recent_std / max(abs(recent_mean), 1e-8)
+        else:
+            self.last_slope = None
+            self.last_cv = None
+
+        if self.last_rolling_loss is not None:
+            self.last_shard_losses[self.active_shard] = float(self.last_rolling_loss)
+
+    def evaluate_auto_trigger(self) -> Optional[str]:
+        mode = self.config.trigger_mode
+        if self.num_shards <= 1 or mode == 'manual':
+            return None
+
+        if mode == 'fixed_interval':
+            if self.steps_in_shard >= max(1, int(self.config.interval_steps)):
+                return "auto:fixed_interval"
+            return None
+
+        if self.steps_in_shard < max(0, int(self.config.min_steps_per_shard)):
+            return None
+
+        if (
+            self.config.max_steps_per_shard is not None
+            and self.steps_in_shard >= int(self.config.max_steps_per_shard)
+        ):
+            return "auto:max_steps_per_shard"
+
+        series = self.shard_norm_losses if self.config.timestep_normalize else self.shard_raw_losses
+        w = max(1, int(self.config.window_size))
+        cw = max(1, int(self.config.compare_window_size))
+        recent = series[-w:]
+
+        if self.config.max_loss_cv is not None:
+            if len(recent) < 2:
+                self.patience_hits = 0
+                return None
+            cv = math.sqrt(_sample_var(recent)) / max(abs(_mean(recent)), 1e-8)
+            if cv > float(self.config.max_loss_cv):
+                self.patience_hits = 0
+                return None
+
+        z = (
+            float(self.config.confidence_z)
+            if (self.config.confidence_z is not None and self.config.confidence_z > 0.0)
+            else 0.0
+        )
+        triggered = False
+
+        if mode == 'plateau':
+            if len(series) < cw + w:
+                return None
+            prev = series[-(cw + w):-w]
+            curr = series[-w:]
+            prev_mean = _mean(prev)
+            curr_mean = _mean(curr)
+            denom = max(abs(prev_mean), 1e-8)
+            if z > 0.0:
+                se_diff = math.sqrt((_sample_var(prev) / len(prev)) + (_sample_var(curr) / len(curr)))
+                eff_imp = (prev_mean - curr_mean + z * se_diff) / denom
+            else:
+                eff_imp = (prev_mean - curr_mean) / denom
+            triggered = eff_imp < float(self.config.min_improvement)
+
+        elif mode == 'slope':
+            if len(series) < max(3, w):
+                return None
+            beta, se_beta = _ols_slope_and_se(series[-w:])
+            eff_slope = (beta - z * se_beta) if z > 0.0 else beta
+            triggered = eff_slope > -float(self.config.min_slope)
+
+        elif mode == 'relative_drop':
+            if (
+                self.shard_baseline_loss is None
+                or len(series) <= int(self.config.warmup_steps)
+                or self.last_rolling_loss is None
+            ):
+                return None
+            denom = max(abs(self.shard_baseline_loss), 1e-8)
+            if z > 0.0 and len(recent) >= 2:
+                se_curr = math.sqrt(_sample_var(recent) / len(recent))
+                eff_drop = (self.shard_baseline_loss - self.last_rolling_loss - z * se_curr) / denom
+            else:
+                eff_drop = (self.shard_baseline_loss - self.last_rolling_loss) / denom
+            triggered = eff_drop >= float(self.config.decline_threshold)
+
+        elif mode == 'absolute_threshold':
+            if (
+                self.config.loss_threshold is None
+                or len(series) < w
+                or self.last_rolling_loss is None
+            ):
+                return None
+            if z > 0.0 and len(recent) >= 2:
+                se_curr = math.sqrt(_sample_var(recent) / len(recent))
+                eff_val = self.last_rolling_loss + z * se_curr
+            else:
+                eff_val = self.last_rolling_loss
+            triggered = eff_val <= float(self.config.loss_threshold)
+
+        if triggered:
+            self.patience_hits += 1
+        else:
+            self.patience_hits = 0
+
+        if self.patience_hits >= max(1, int(self.config.patience)):
+            return f"auto:{mode}"
+        return None
 
     def choose_next_shard(self, rng: random.Random) -> int:
         if self.num_shards <= 1:
@@ -200,7 +620,7 @@ class DatasetRotationState:
         return (self.active_shard + 1) % self.num_shards
 
     def to_ui_dict(self) -> dict:
-        return {
+        payload = {
             'dataset_id': self.dataset_id,
             'label': self.label,
             'active_shard': self.active_shard,
@@ -208,7 +628,13 @@ class DatasetRotationState:
             'steps_in_shard': self.steps_in_shard,
             'switch_count': self.switch_count,
             'sampling_weight': self.sampling_weight,
+            'trigger_mode': self.config.trigger_mode,
         }
+        if self.last_rolling_loss is not None:
+            payload['rolling_loss'] = round(float(self.last_rolling_loss), 6)
+        if self.last_slope is not None:
+            payload['slope'] = round(float(self.last_slope), 6)
+        return payload
 
     def state_dict(self) -> dict:
         return {
@@ -219,8 +645,26 @@ class DatasetRotationState:
             'steps_in_shard': self.steps_in_shard,
             'switch_count': self.switch_count,
             'last_switch_step': self.last_switch_step,
+            'base_sampling_weight': self.base_sampling_weight,
             'sampling_weight': self.sampling_weight,
-            'last_shard_losses': dict(self.last_shard_losses),
+            'timestep_normalizer': self.timestep_normalizer.state_dict(),
+            'dataset_baseline_loss': self.dataset_baseline_loss,
+            'dataset_warmup_sum': self.dataset_warmup_sum,
+            'dataset_warmup_count': self.dataset_warmup_count,
+            'dataset_ema_loss': self.dataset_ema_loss,
+            'last_shard_losses': {int(k): float(v) for k, v in self.last_shard_losses.items()},
+            'shard_raw_losses': [float(x) for x in self.shard_raw_losses],
+            'shard_norm_losses': [float(x) for x in self.shard_norm_losses],
+            'shard_ema_loss': self.shard_ema_loss,
+            'shard_baseline_loss': self.shard_baseline_loss,
+            'shard_warmup_sum': self.shard_warmup_sum,
+            'shard_warmup_count': self.shard_warmup_count,
+            'patience_hits': self.patience_hits,
+            'last_raw_loss': self.last_raw_loss,
+            'last_norm_loss': self.last_norm_loss,
+            'last_rolling_loss': self.last_rolling_loss,
+            'last_slope': self.last_slope,
+            'last_cv': self.last_cv,
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -231,18 +675,60 @@ class DatasetRotationState:
         self.steps_in_shard = int(state.get('steps_in_shard', 0))
         self.switch_count = int(state.get('switch_count', 0))
         self.last_switch_step = int(state.get('last_switch_step', 0))
+        if 'base_sampling_weight' in state and state['base_sampling_weight'] is not None:
+            bw = float(state['base_sampling_weight'])
+            if bw > 0:
+                self.base_sampling_weight = bw
         if 'sampling_weight' in state and state['sampling_weight'] is not None:
             weight = float(state['sampling_weight'])
             if weight > 0:
                 self.sampling_weight = weight
+                self.config.sampling_weight = weight
+        if 'timestep_normalizer' in state:
+            self.timestep_normalizer.load_state_dict(state.get('timestep_normalizer'))
+        self.dataset_baseline_loss = (
+            float(state['dataset_baseline_loss'])
+            if state.get('dataset_baseline_loss') is not None else None
+        )
+        self.dataset_warmup_sum = float(state.get('dataset_warmup_sum', 0.0))
+        self.dataset_warmup_count = int(state.get('dataset_warmup_count', 0))
+        self.dataset_ema_loss = (
+            float(state['dataset_ema_loss'])
+            if state.get('dataset_ema_loss') is not None else None
+        )
         if 'last_shard_losses' in state and isinstance(state['last_shard_losses'], dict):
             self.last_shard_losses = {
                 int(k): float(v) for k, v in state['last_shard_losses'].items()
             }
+        self.shard_raw_losses = [float(x) for x in state.get('shard_raw_losses', [])][-self._max_history:]
+        self.shard_norm_losses = [float(x) for x in state.get('shard_norm_losses', [])][-self._max_history:]
+        self.shard_ema_loss = (
+            float(state['shard_ema_loss']) if state.get('shard_ema_loss') is not None else None
+        )
+        self.shard_baseline_loss = (
+            float(state['shard_baseline_loss'])
+            if state.get('shard_baseline_loss') is not None else None
+        )
+        self.shard_warmup_sum = float(state.get('shard_warmup_sum', 0.0))
+        self.shard_warmup_count = int(state.get('shard_warmup_count', 0))
+        self.patience_hits = int(state.get('patience_hits', 0))
+        self.last_raw_loss = (
+            float(state['last_raw_loss']) if state.get('last_raw_loss') is not None else None
+        )
+        self.last_norm_loss = (
+            float(state['last_norm_loss']) if state.get('last_norm_loss') is not None else None
+        )
+        self.last_rolling_loss = (
+            float(state['last_rolling_loss'])
+            if state.get('last_rolling_loss') is not None else None
+        )
+        self.last_slope = float(state['last_slope']) if state.get('last_slope') is not None else None
+        self.last_cv = float(state['last_cv']) if state.get('last_cv') is not None else None
+        self._updated_since_eval = False
 
 
 class DatasetRotationController:
-    """Coordinates independent per-dataset shard rotation, stale-batch checks, and state."""
+    """Coordinates independent per-dataset shard rotation, loss tracking, and sampling weights."""
 
     def __init__(
         self,
@@ -253,6 +739,7 @@ class DatasetRotationController:
         self._rng = random.Random(seed)
         self.sampler: Optional['RotationAwareSampler'] = None
         self._on_rotate_callbacks: List[Callable[[dict], None]] = []
+        self.last_rebalance_step: int = 0
 
     def attach_sampler(self, sampler: 'RotationAwareSampler') -> None:
         self.sampler = sampler
@@ -379,17 +866,111 @@ class DatasetRotationController:
                 return True
         return False
 
-    def record_step(self, batch_list: List[Optional['DataLoaderBatchDTO']], step: int) -> None:
+    def record_step(
+        self,
+        batch_list: List[Optional['DataLoaderBatchDTO']],
+        step: int,
+        loss_records: Optional[List[dict]] = None,
+    ) -> None:
+        recorded_from_loss = set()
+        if loss_records:
+            grouped: Dict[str, List[Tuple[float, Optional[float]]]] = {}
+            for rec in loss_records:
+                dataset_id = rec.get('dataset_id')
+                state = self.states.get(dataset_id) if dataset_id is not None else None
+                if state is None:
+                    continue
+                shard_id = rec.get('shard_id')
+                if shard_id is not None:
+                    sub_shards = rec.get('num_rotation_shards') or state.num_shards
+                    expected = state.active_shard % max(1, int(sub_shards))
+                    if int(shard_id) != expected:
+                        continue
+                raw_loss = rec.get('raw_loss')
+                if raw_loss is None or not math.isfinite(float(raw_loss)):
+                    continue
+                grouped.setdefault(dataset_id, []).append(
+                    (float(raw_loss), rec.get('timestep_norm'))
+                )
+            for dataset_id, samples in grouped.items():
+                state = self.states[dataset_id]
+                state.record_loss_samples(samples)
+                state.steps_in_shard += 1
+                state._updated_since_eval = True
+                recorded_from_loss.add(dataset_id)
+
         seen_datasets = set()
         for batch in batch_list:
             if batch is None or self.is_stale_batch(batch):
                 continue
             for fi in (getattr(batch, 'file_items', None) or []):
+                if getattr(fi, 'is_reg', False):
+                    continue
                 dataset_id = getattr(fi, 'rotation_dataset_id', None)
                 if dataset_id is not None and dataset_id in self.states:
                     seen_datasets.add(dataset_id)
         for dataset_id in seen_datasets:
-            self.states[dataset_id].steps_in_shard += 1
+            if dataset_id not in recorded_from_loss:
+                state = self.states[dataset_id]
+                state.steps_in_shard += 1
+                state._updated_since_eval = True
+
+    def evaluate_auto_rotations(self) -> List[Tuple[str, str]]:
+        triggers: List[Tuple[str, str]] = []
+        for dataset_id, state in self.states.items():
+            if not state._updated_since_eval:
+                continue
+            state._updated_since_eval = False
+            reason = state.evaluate_auto_trigger()
+            if reason is not None:
+                triggers.append((dataset_id, reason))
+        return triggers
+
+    def rebalance_sampling_weights(self, step: int) -> List[dict]:
+        participating = [
+            state
+            for state in self.states.values()
+            if state.config.dynamic_weight
+            and state.dataset_baseline_loss is not None
+            and state.dataset_ema_loss is not None
+        ]
+        if len(participating) < 2:
+            return []
+        interval = min(max(1, int(s.config.weight_rebalance_every)) for s in participating)
+        if (int(step) - self.last_rebalance_step) < interval:
+            return []
+
+        drift_ratios = {
+            s.dataset_id: max(0.0, float(s.dataset_ema_loss)) / max(abs(float(s.dataset_baseline_loss)), 1e-8)
+            for s in participating
+        }
+        mean_ratio = max(_mean(list(drift_ratios.values())), 1e-8)
+        events: List[dict] = []
+        for state in participating:
+            r_d = drift_ratios[state.dataset_id]
+            rel = max(r_d / mean_ratio, 1e-8)
+            temp = float(state.config.weight_temperature)
+            target = state.base_sampling_weight * (rel ** temp)
+            min_w = float(state.config.min_sampling_weight)
+            max_w = float(state.config.max_sampling_weight)
+            target = max(min_w, min(max_w, target))
+            old_w = state.sampling_weight
+            alpha = float(state.config.weight_ema_alpha)
+            new_w = (1.0 - alpha) * old_w + alpha * target
+            new_w = max(min_w, min(max_w, new_w))
+            self.set_sampling_weight(state.dataset_id, new_w)
+            if abs(new_w - old_w) > 1e-6:
+                events.append({
+                    'dataset_id': state.dataset_id,
+                    'label': state.label,
+                    'old_weight': old_w,
+                    'new_weight': new_w,
+                    'drift_ratio': r_d,
+                    'step': int(step),
+                })
+
+        self.last_rebalance_step = int(step)
+        return events
 
     def get_log_metrics(self) -> Dict[str, float]:
         metrics: Dict[str, float] = {}
@@ -397,6 +978,17 @@ class DatasetRotationController:
             metrics[f"rotation/{dataset_id}/active_shard"] = float(state.active_shard)
             metrics[f"rotation/{dataset_id}/steps_in_shard"] = float(state.steps_in_shard)
             metrics[f"rotation/{dataset_id}/switch_count"] = float(state.switch_count)
+            metrics[f"rotation/{dataset_id}/sampling_weight"] = float(state.sampling_weight)
+            if state.last_raw_loss is not None:
+                metrics[f"rotation/{dataset_id}/raw_loss"] = float(state.last_raw_loss)
+            if state.last_norm_loss is not None:
+                metrics[f"rotation/{dataset_id}/norm_loss"] = float(state.last_norm_loss)
+            if state.last_rolling_loss is not None:
+                metrics[f"rotation/{dataset_id}/rolling_loss"] = float(state.last_rolling_loss)
+            if state.last_slope is not None:
+                metrics[f"rotation/{dataset_id}/slope"] = float(state.last_slope)
+            if state.last_cv is not None:
+                metrics[f"rotation/{dataset_id}/loss_cv"] = float(state.last_cv)
         return metrics
 
     def to_ui_state_json(self) -> str:
@@ -405,13 +997,15 @@ class DatasetRotationController:
 
     def state_dict(self) -> dict:
         return {
-            'version': 1,
+            'version': 2,
+            'last_rebalance_step': int(self.last_rebalance_step),
             'datasets': {dataset_id: state.state_dict() for dataset_id, state in self.states.items()},
         }
 
     def load_state_dict(self, state: Optional[dict]) -> None:
         if not state:
             return
+        self.last_rebalance_step = int(state.get('last_rebalance_step', 0))
         datasets_state = state.get('datasets', {})
         if not isinstance(datasets_state, dict):
             return

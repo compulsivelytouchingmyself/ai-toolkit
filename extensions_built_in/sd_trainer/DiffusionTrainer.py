@@ -281,7 +281,7 @@ class DiffusionTrainer(SDTrainer):
 
         return self._retry_db_operation(_check_rotate)
 
-    def maybe_rotate_dataset(self):
+    def _check_ui_rotation_trigger(self):
         if not self.is_ui_trainer:
             return
         if getattr(self, 'dataset_rotation_controller', None) is None:
@@ -296,6 +296,15 @@ class DiffusionTrainer(SDTrainer):
             self.rotate_dataset(target=req, reason='ui_manual')
             if self.progress_bar is not None:
                 self.progress_bar.unpause()
+
+    def maybe_rotate_dataset(self):
+        if not self.is_ui_trainer:
+            return
+        if getattr(self, 'dataset_rotation_controller', None) is None:
+            return
+        if self.is_grad_accumulation_step:
+            return
+        self._check_ui_rotation_trigger()
         if getattr(self, '_rotation_ui_dirty', False):
             self.publish_rotation_state()
             self._rotation_ui_dirty = False
