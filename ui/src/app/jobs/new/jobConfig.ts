@@ -147,6 +147,13 @@ export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
     jobConfig.config.process[0].type = 'diffusion_trainer';
   }
 
+  if (
+    jobConfig?.config?.process?.[0]?.model &&
+    (jobConfig.config.process[0].model.arch === 'sd15' || jobConfig.config.process[0].model.arch === 'sd1.5')
+  ) {
+    jobConfig.config.process[0].model.arch = 'sd1';
+  }
+
   if ('auto_memory' in jobConfig.config.process[0].model) {
     jobConfig.config.process[0].model.layer_offloading = (jobConfig.config.process[0].model.auto_memory ||
       false) as boolean;

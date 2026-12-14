@@ -1,5 +1,5 @@
 import os
-from typing import TYPE_CHECKING, List, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 import cv2
 import torch
 
@@ -348,6 +348,11 @@ class DataLoaderBatchDTO:
             self.prompt_embeds: Union[PromptEmbeds, None] = None
             # diff output preservation embeds (trigger word replaced with class)
             self.dop_prompt_embeds: Union[PromptEmbeds, None] = None
+            # Inverse DOP peer prompt embeds keyed by peer token (or loaded lazily per item path)
+            self.inverse_dop_embed_paths: List[dict] = [
+                dict(getattr(x, '_active_inverse_dop_embed_paths', {}) or {}) for x in self.file_items
+            ]
+            self.inverse_dop_prompt_embeds_by_peer: dict = {}
             # D-OPSD teacher embeds (trigger word replaced with the self-reference token)
             self.dopsd_prompt_embeds: Union[PromptEmbeds, None] = None
             # if self.file_items[0].control_tensor is not None:
@@ -572,6 +577,22 @@ class DataLoaderBatchDTO:
 
                 self.dopsd_prompt_embeds = concat_prompt_embeds(dopsd_prompt_embeds_list, padding_side=padding_side)
 
+            if self.file_items and all([bool(getattr(x, 'inverse_dop_prompt_embeds_by_peer', None)) for x in self.file_items]):
+                common_peers = set.intersection(*[
+                    set(x.inverse_dop_prompt_embeds_by_peer.keys()) for x in self.file_items
+                ])
+                padding_side = self.file_items[0].te_padding_side
+                for peer in sorted(common_peers):
+                    peer_list = []
+                    for x in self.file_items:
+                        y = x.inverse_dop_prompt_embeds_by_peer[peer]
+                        if getattr(x, 'text_embedding_space_version', None) == "zimage" and not isinstance(y.text_embeds, list):
+                            y.text_embeds = [y.text_embeds]
+                        peer_list.append(y)
+                    self.inverse_dop_prompt_embeds_by_peer[peer] = concat_prompt_embeds(
+                        peer_list, padding_side=padding_side
+                    )
+
             if any([x.audio_tensor is not None for x in self.file_items]):
                 # find one to use as a base
                 base_audio_tensor = None
@@ -606,6 +627,48 @@ class DataLoaderBatchDTO:
         self, trigger=None, to_replace_list=None, add_if_not_present=True
     ):
         return [x.caption_short for x in self.file_items]
+
+    def get_inverse_dop_prompt_embeds(
+        self,
+        peer_tokens_per_item: List[str],
+        item_indices: Optional[List[int]] = None,
+    ) -> Union[PromptEmbeds, None]:
+        if not self.file_items:
+            return None
+        if item_indices is not None:
+            items = [self.file_items[i] for i in item_indices if 0 <= i < len(self.file_items)]
+            embed_paths_list = [
+                self.inverse_dop_embed_paths[i] if i < len(self.inverse_dop_embed_paths) else {}
+                for i in item_indices
+            ]
+        else:
+            items = self.file_items
+            embed_paths_list = self.inverse_dop_embed_paths
+        if not items or len(peer_tokens_per_item) != len(items):
+            return None
+        if (
+            item_indices is None
+            and len(set(peer_tokens_per_item)) == 1
+            and peer_tokens_per_item[0] in self.inverse_dop_prompt_embeds_by_peer
+        ):
+            return self.inverse_dop_prompt_embeds_by_peer[peer_tokens_per_item[0]]
+
+        embeds_list = []
+        for idx, (item, peer) in enumerate(zip(items, peer_tokens_per_item)):
+            preloaded = (getattr(item, 'inverse_dop_prompt_embeds_by_peer', None) or {}).get(peer)
+            if preloaded is not None:
+                y = preloaded
+            else:
+                item_paths = embed_paths_list[idx] if idx < len(embed_paths_list) else {}
+                path = item_paths.get(peer)
+                if path is None or not os.path.exists(path):
+                    return None
+                y = PromptEmbeds.load(path)
+            if getattr(item, 'text_embedding_space_version', None) == "zimage" and not isinstance(y.text_embeds, list):
+                y.text_embeds = [y.text_embeds]
+            embeds_list.append(y)
+        padding_side = getattr(items[0], 'te_padding_side', 'right')
+        return concat_prompt_embeds(embeds_list, padding_side=padding_side)
 
     @property
     def latents(self) -> Union[torch.Tensor, None]:
@@ -657,6 +720,7 @@ class DataLoaderBatchDTO:
         del self.audio_tensor
         del self.audio_data
         del self.first_frame_latents
+        self.inverse_dop_prompt_embeds_by_peer = {}
         for file_item in self.file_items:
             file_item.cleanup()
 

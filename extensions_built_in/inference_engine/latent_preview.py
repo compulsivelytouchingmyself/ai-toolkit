@@ -74,6 +74,8 @@ def preview_info(arch: str, channels: Optional[int] = None, dims: Optional[int] 
     latent cannot be previewed linearly (pixel-space models, audio)."""
     # UI arch names may carry a variant suffix ("zimage:turbo", "wan21:1b")
     arch = (arch or "").split(":")[0]
+    if arch in ("sd15", "sd1.5"):
+        arch = "sd1"
     name = ARCH_LATENT_FORMAT.get(arch, "__unset__")
     if name is None:
         return None

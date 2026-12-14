@@ -386,6 +386,8 @@ RotationTriggerMode = Literal[
 ]
 RotationOrderMode = Literal['round_robin', 'random_no_repeat', 'highest_last_loss']
 ShardStrategy = Literal['bucket_stratified', 'random', 'sequential']
+InverseDOPTeacherSource = Literal['ema', 'lora', 'periodic_snapshot', 'base']
+InverseDOPMode = Literal['margin_repulsion', 'orthogonal_delta', 'negative_guidance_target']
 
 
 class DatasetRotationConfig:
@@ -562,6 +564,28 @@ class TrainConfig:
         # blank prompt preservation will preserve the model's knowledge of a blank prompt
         self.blank_prompt_preservation = kwargs.get('blank_prompt_preservation', False)
         self.blank_prompt_preservation_multiplier = kwargs.get('blank_prompt_preservation_multiplier', 1.0)
+
+        # Phase 3: bounded multi-concept Inverse DOP ("Tony IS Tony, IS a man, and IS NOT Jim")
+        self.inverse_dop: bool = bool(kwargs.get('inverse_dop', False))
+        self.inverse_dop_auto_peers: bool = bool(kwargs.get('inverse_dop_auto_peers', True))
+        raw_inv_tokens = kwargs.get('inverse_dop_tokens', None)
+        if raw_inv_tokens is None:
+            self.inverse_dop_tokens: Optional[List[str]] = None
+        elif isinstance(raw_inv_tokens, str):
+            self.inverse_dop_tokens = [t.strip() for t in raw_inv_tokens.split(',') if t.strip()]
+        else:
+            self.inverse_dop_tokens = [str(t).strip() for t in raw_inv_tokens if str(t).strip()]
+        self.inverse_dop_teacher_source: InverseDOPTeacherSource = kwargs.get('inverse_dop_teacher_source', 'ema')
+        self.inverse_dop_mode: InverseDOPMode = kwargs.get('inverse_dop_mode', 'margin_repulsion')
+        self.inverse_dop_multiplier: float = float(kwargs.get('inverse_dop_multiplier', 0.5))
+        self.inverse_dop_margin: float = float(kwargs.get('inverse_dop_margin', 0.25))
+        self.inverse_dop_start_step: int = int(kwargs.get('inverse_dop_start_step', 50))
+        self.inverse_dop_peer_min_steps: int = int(kwargs.get('inverse_dop_peer_min_steps', 0))
+        self.inverse_dop_min_delta_norm: float = float(kwargs.get('inverse_dop_min_delta_norm', 0.05))
+        self.inverse_dop_snapshot_every: int = int(kwargs.get('inverse_dop_snapshot_every', 200))
+        self.inverse_dop_preserve_negative: bool = bool(kwargs.get('inverse_dop_preserve_negative', False))
+        self.inverse_dop_preserve_multiplier: float = float(kwargs.get('inverse_dop_preserve_multiplier', 0.5))
+        self.inverse_dop_preserve_prob: float = float(kwargs.get('inverse_dop_preserve_prob', 1.0))
         
         # legacy
         if match_adapter_assist and self.match_adapter_chance == 0.0:
@@ -848,6 +872,8 @@ class ModelConfig:
         
         if self.arch == "flex1":
             self.arch = "flux"
+        if self.arch in ("sd15", "sd1.5"):
+            self.arch = "sd1"
             
         
         # handle migrating to new model arch
@@ -1029,6 +1055,21 @@ class DatasetConfig:
         # the dataset trigger word is replaced with the class in the caption for DOP embeddings
         self.diff_output_preservation: bool = kwargs.get('diff_output_preservation', False)
         self.diff_output_preservation_class: str = kwargs.get('diff_output_preservation_class', '')
+        concept_tok = kwargs.get('concept_token', None)
+        self.concept_token: Optional[str] = (
+            str(concept_tok).strip() if concept_tok is not None and str(concept_tok).strip() != '' else None
+        )
+        self.inverse_dop: bool = bool(kwargs.get('inverse_dop', False))
+        raw_ds_inv = kwargs.get('inverse_dop_tokens', None)
+        if raw_ds_inv is None:
+            self.inverse_dop_tokens: Optional[List[str]] = None
+        elif isinstance(raw_ds_inv, str):
+            self.inverse_dop_tokens = [t.strip() for t in raw_ds_inv.split(',') if t.strip()]
+        else:
+            self.inverse_dop_tokens = [str(t).strip() for t in raw_ds_inv if str(t).strip()]
+        self.inverse_dop_peer_tokens: List[str] = [
+            str(t).strip() for t in (kwargs.get('inverse_dop_peer_tokens', []) or []) if str(t).strip()
+        ]
         random_triggers = kwargs.get('random_triggers', [])
         # if they are a string, load them from a file
         if isinstance(random_triggers, str) and os.path.exists(random_triggers):
@@ -1772,3 +1813,63 @@ def validate_configs(
                     raise ValueError(f"weight_ema_alpha must be in (0, 1], got {rot.weight_ema_alpha}")
                 if rot.weight_temperature <= 0:
                     raise ValueError(f"weight_temperature must be > 0, got {rot.weight_temperature}")
+
+    if getattr(train_config, 'inverse_dop', False):
+        if train_config.inverse_dop_teacher_source not in ('ema', 'lora', 'periodic_snapshot', 'base'):
+            raise ValueError(
+                f"Invalid inverse_dop_teacher_source: {train_config.inverse_dop_teacher_source}"
+            )
+        if train_config.inverse_dop_mode not in ('margin_repulsion', 'orthogonal_delta', 'negative_guidance_target'):
+            raise ValueError(f"Invalid inverse_dop_mode: {train_config.inverse_dop_mode}")
+        if train_config.inverse_dop_multiplier < 0.0:
+            raise ValueError(
+                f"inverse_dop_multiplier must be >= 0, got {train_config.inverse_dop_multiplier}"
+            )
+        if train_config.inverse_dop_mode == 'orthogonal_delta':
+            if not (-1.0 <= train_config.inverse_dop_margin < 1.0):
+                raise ValueError(
+                    f"inverse_dop_margin for orthogonal_delta must be in [-1.0, 1.0), got {train_config.inverse_dop_margin}"
+                )
+        elif train_config.inverse_dop_margin <= 0.0:
+            raise ValueError(f"inverse_dop_margin must be > 0, got {train_config.inverse_dop_margin}")
+        if train_config.inverse_dop_start_step < 0:
+            raise ValueError(
+                f"inverse_dop_start_step must be >= 0, got {train_config.inverse_dop_start_step}"
+            )
+        if train_config.inverse_dop_peer_min_steps < 0:
+            raise ValueError(
+                f"inverse_dop_peer_min_steps must be >= 0, got {train_config.inverse_dop_peer_min_steps}"
+            )
+        if train_config.inverse_dop_min_delta_norm < 0.0:
+            raise ValueError(
+                f"inverse_dop_min_delta_norm must be >= 0, got {train_config.inverse_dop_min_delta_norm}"
+            )
+        if train_config.inverse_dop_snapshot_every < 1:
+            raise ValueError(
+                f"inverse_dop_snapshot_every must be >= 1, got {train_config.inverse_dop_snapshot_every}"
+            )
+        if train_config.inverse_dop_preserve_multiplier < 0.0:
+            raise ValueError(
+                f"inverse_dop_preserve_multiplier must be >= 0, got {train_config.inverse_dop_preserve_multiplier}"
+            )
+        if not (0.0 <= train_config.inverse_dop_preserve_prob <= 1.0):
+            raise ValueError(
+                f"inverse_dop_preserve_prob must be in [0, 1], got {train_config.inverse_dop_preserve_prob}"
+            )
+        if train_config.train_text_encoder:
+            raise ValueError("inverse_dop is not supported with train_text_encoder")
+        if train_config.inverse_dop_teacher_source == 'ema' and not train_config.ema_config.use_ema:
+            raise ValueError("inverse_dop_teacher_source='ema' requires train.ema_config.use_ema=True")
+        if train_config.inverse_dop_preserve_negative and train_config.inverse_dop_teacher_source == 'lora':
+            raise ValueError(
+                "inverse_dop_preserve_negative cannot be used with inverse_dop_teacher_source='lora'"
+            )
+        non_reg = [ds for ds in dataset_configs if not ds.is_reg]
+        if non_reg and not any(ds.inverse_dop for ds in non_reg):
+            from toolkit.inverse_dop import resolve_dataset_peer_tokens
+            resolve_dataset_peer_tokens(dataset_configs, train_config)
+        if not any(getattr(ds, 'inverse_dop_peer_tokens', None) for ds in non_reg):
+            raise ValueError(
+                "inverse_dop=True requires at least one non-reg dataset with resolved peer tokens "
+                "(configure multiple datasets with trigger_word/default_caption or set inverse_dop_tokens)."
+            )

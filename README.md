@@ -5,8 +5,8 @@ An experimental research fork of [ostris/ai-toolkit](https://github.com/ostris/a
 While **Qwen-Image-2.1** (Base & Turbo) is the initial cloud-compute validation target, the core primitives are architecture-agnostic and apply across characters, artistic styles, similar objects, physiological/anatomical configurations, and fine-grained visual categories.
 
 > [!NOTE]
-> **Status: Phases 1 & 2 Implemented (Data-Plane Dataset Rotation, Per-Dataset Loss Accounting & Automatic Scheduling); Phase 3+ Planned**
-> Independent cache-backed dataset rotation, manual runtime controls, per-dataset loss tracking, early timestep normalization, automatic triggers, and dynamic `sampling_weight` rebalancing are implemented and CPU-tested. Phase 3 (per-dataset DOP tokens & bounded Inverse DOP) and Phase 4 (job-creation Web UI forms) remain planned in [`TODO.md`](./TODO.md). Upstream AI Toolkit behavior stays intact when opt-in flags are disabled.
+> **Status: Phases 1–3 Implemented (Data-Plane Dataset Rotation, Per-Dataset Loss Accounting & Automatic Scheduling, Per-Dataset Tokens & Bounded Inverse DOP); Phase 4 Web UI & Phase 5 Cloud GPU Ablations Planned**
+> Independent cache-backed dataset rotation, manual runtime controls, per-dataset loss tracking, early timestep normalization, automatic triggers, dynamic `sampling_weight` rebalancing, per-dataset DOP class/token overrides, disk-cached peer `AdvancedPromptEmbeds`, and bounded multi-concept Inverse DOP are implemented and CPU-verified (`testing/test_dataset_rotation.py` & `testing/test_inverse_dop.py`). Phase 4 (job-creation Web UI controls) and Phase 5 (cloud GPU convergence evaluation on Qwen-Image-2.1) remain in [`TODO.md`](./TODO.md). Upstream AI Toolkit behavior stays intact when opt-in flags are disabled.
 >
 > For upstream installation, full model support lists, and standard training documentation, see [`UPSTREAM_README.md`](./UPSTREAM_README.md).
 
@@ -48,7 +48,7 @@ Each dataset tracks its own reconstruction loss history (captured at the per-sam
 - **Diminishing-Returns Heuristic Suite:** Supports `fixed_interval`, `plateau` (consecutive rolling-window comparisons, `min_improvement`, `patience`), rolling `slope`, `relative_drop`, `absolute_threshold`, optional variance/confidence gating (`max_loss_cv`, `confidence_z`), `min_steps_per_shard` / `max_steps_per_shard` bounds, and optional dynamic per-dataset `sampling_weight` rebalancing (`dynamic_weight`).
 - *Important framing:* Loss is treated strictly as a **refresh heuristic** for rotating training evidence, not definitive proof that a concept has been learned or memorized.
 
-### 3. Per-Dataset Tokens & Multi-Concept Inverse DOP (`inverse_dop`) — *Planned (Phase 3)*
+### 3. Per-Dataset Tokens & Multi-Concept Inverse DOP (`inverse_dop`) — *Implemented (Phase 3)*
 
 - **Per-Dataset Concept Tokens & DOP Class Override:** Resolves each non-reg dataset's token automatically (`dataset.trigger_word` → `dataset.default_caption` fallback → global `trigger_word`) and allows per-dataset `diff_output_preservation_class` overrides (supporting both same-class pairs like `"woman"`/`"woman"` and mixed-class pairs like `"woman"`/`"man"`).
 - **Bounded Contrastive Formulations:** Instead of unbounded negative MSE (which diverges to $-\infty$), supports three bounded formulations:
@@ -56,14 +56,14 @@ Each dataset tracks its own reconstruction loss history (captured at the per-sam
   - `orthogonal_delta`: bounded cosine penalty on class-subtracted prediction deltas above margin $m$.
   - `negative_guidance_target`: convex MSE toward a teacher-shifted negative-guidance target.
 - **Test-Driven Scientific Framing:** Class-subtracted prediction residuals and orthogonality are treated as **experimentally testable hypotheses** (residuals may still retain correlated pose, lighting, or composition cues; distinct concepts may retain legitimate overlap). Teacher sources (`ema`, `lora`, `periodic_snapshot`, `base`), detached peer predictions, cold-start readiness gates, and optional peer preservation (`inverse_dop_preserve_negative`) are designed for clean ablation.
-- **Qwen-Image-2.1 Ready:** Pre-caches peer-substituted `AdvancedPromptEmbeds` under `cache_text_embeddings: true` so the VLM text encoder stays out of VRAM during training, and works with both `qwen_image_2` and `qwen_image_2:turbo`.
+- **Qwen-Image-2.1 Ready:** Pre-caches peer-substituted `AdvancedPromptEmbeds` under `cache_text_embeddings: true` so the VLM text encoder stays out of VRAM during training, and preserves `assistant_lora` on `qwen_image_2:turbo` when `inverse_dop_teacher_source: "base"` disables the student LoRA.
 
 ---
 
-## Target YAML Example (Phases 1–2 Active; Phase 3 Inverse DOP Pending)
+## Target YAML Example (Phases 1–3 Active via CLI / YAML)
 
-> [!WARNING]
-> **Dataset rotation & Phase 2 loss options below are active now; per-dataset `trigger_word`/DOP class migration and `inverse_dop_*` options require Phase 3 in [`TODO.md`](./TODO.md).**
+> [!TIP]
+> **All Phase 1–3 dataset rotation, per-dataset DOP, and `inverse_dop_*` YAML fields below are active now on CPU-verified paths.** See also [`config/examples/train_lora_qwen_image_21_multichar.yaml`](./config/examples/train_lora_qwen_image_21_multichar.yaml). Phase 4 job-creation Web UI forms and Phase 5 cloud GPU experiments are tracked in [`TODO.md`](./TODO.md).
 
 ```yaml
 ---

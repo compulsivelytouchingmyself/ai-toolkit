@@ -1,0 +1,154 @@
+---
+job: extension
+config:
+  # Multi-character Qwen-Image-2.1 LoRA training with:
+  #   1) Independent cache-backed micro-shard rotation per dataset
+  #   2) Per-dataset trigger words & DOP parent classes (no global trigger overwrite)
+  #   3) Bounded EMA-anchored multi-concept Inverse DOP + peer preservation
+  name: "qwen_image_21_multichar_inverse_dop"
+  process:
+    - type: 'sd_trainer'
+      training_folder: "output"
+      device: cuda:0
+      network:
+        type: "lora"
+        linear: 16
+        linear_alpha: 16
+      save:
+        dtype: float16
+        save_every: 250
+        max_step_saves_to_keep: 4
+      datasets:
+        # Dataset A (e.g., Character Alice).
+        # If no .txt captions exist, set default_caption instead of trigger_word
+        # and Inverse DOP will automatically treat default_caption as the concept token.
+        - folder_path: "/path/to/char_alice_images"
+          trigger_word: "chr_alice"
+          diff_output_preservation_class: "woman"  # per-dataset parent class (overrides train fallback)
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [512, 768, 1024]
+          rotation:
+            enabled: true
+            dataset_id: "char_alice"
+            shard_size: 8
+            trigger_mode: "plateau"
+            loss_averaging: "ema"
+            num_timestep_bins: 10
+            warmup_steps: 20
+            min_steps_per_shard: 30
+            max_steps_per_shard: 120
+            interval_steps: 50
+            window_size: 10
+            compare_window_size: 10
+            min_improvement: 0.01
+            patience: 2
+            dynamic_weight: true
+            min_sampling_weight: 0.5
+            max_sampling_weight: 2.0
+
+        # Dataset B (e.g., Character Bob; can share "woman" or use a distinct class like "man").
+        - folder_path: "/path/to/char_bob_images"
+          trigger_word: "chr_bob"
+          diff_output_preservation_class: "woman"
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [512, 768, 1024]
+          rotation:
+            enabled: true
+            dataset_id: "char_bob"
+            shard_size: 8
+            trigger_mode: "plateau"
+            loss_averaging: "ema"
+            num_timestep_bins: 10
+            warmup_steps: 20
+            min_steps_per_shard: 30
+            max_steps_per_shard: 120
+            interval_steps: 50
+            window_size: 10
+            compare_window_size: 10
+            min_improvement: 0.01
+            patience: 2
+            dynamic_weight: true
+            min_sampling_weight: 0.5
+            max_sampling_weight: 2.0
+
+      train:
+        batch_size: 1
+        # Keep pool_datasets=false so unpooled independent shard rotation and
+        # per-dataset DOP/Inverse DOP metadata stay separated per dataset.
+        pool_datasets: false
+        # Pre-cache VAE latents + normal/DOP/Inverse-DOP prompt embeds on disk before training.
+        cache_text_embeddings: true
+        unload_text_encoder: false
+        steps: 2500
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: "flowmatch"
+        timestep_type: "shift"
+        optimizer: "adamw8bit"
+        lr: 1e-4
+        dtype: bf16
+
+        # Standard DOP preserves the parent class prior while Inverse DOP uses the
+        # cached base-model class prediction (when available) as a residual anchor.
+        diff_output_preservation: true
+        diff_output_preservation_class: "person"  # fallback if a dataset omits its own class
+        diff_output_preservation_multiplier: 1.0
+
+        ema_config:
+          use_ema: true
+          ema_decay: 0.995
+
+        # Bounded Multi-Concept Inverse DOP
+        inverse_dop: true
+        inverse_dop_mode: "margin_repulsion"  # margin_repulsion | orthogonal_delta | negative_guidance_target
+        inverse_dop_multiplier: 0.1
+        inverse_dop_margin: 0.25
+        inverse_dop_teacher_source: "ema"  # ema | periodic_snapshot | base | lora
+        inverse_dop_start_step: 100
+        inverse_dop_peer_min_steps: 25
+        inverse_dop_min_delta_norm: 0.05
+        inverse_dop_auto_peers: true
+        inverse_dop_preserve_negative: true
+        inverse_dop_preserve_multiplier: 0.25
+        inverse_dop_preserve_prob: 0.25
+
+      model:
+        name_or_path: "Comfy-Org/Qwen-Image-2.1"
+        arch: "qwen_image_2"
+        # For Qwen-Image-2.1 Turbo instead, switch arch to "qwen_image_2:turbo"
+        # and include assistant_lora_path + model_kwargs.turbo: true.
+        quantize: true
+        qtype: "convrot8"
+        quantize_te: true
+        qtype_te: "convrot8"
+        low_vram: true
+        model_kwargs:
+          rgba: false
+
+      sample:
+        sampler: "flowmatch"
+        sample_every: 250
+        sample_start_step: 0
+        width: 1024
+        height: 1024
+        prompts:
+          - "chr_alice smiling outdoors in golden hour natural light, waist up portrait"
+          - "chr_bob smiling outdoors in golden hour natural light, waist up portrait"
+          - "chr_alice and chr_bob standing side by side at a coffee shop, candid photo"
+          - "a woman smiling outdoors in golden hour natural light, waist up portrait"
+        neg: ""
+        seed: 42
+        walk_seed: true
+        guidance_scale: 3.0
+        sample_steps: 25
+meta:
+  name: "[name]"
+  version: "1.0"

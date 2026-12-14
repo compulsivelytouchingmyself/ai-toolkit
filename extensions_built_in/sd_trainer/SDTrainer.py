@@ -21,6 +21,7 @@ from toolkit.guidance import get_targeted_guidance_loss, get_guidance_loss, Guid
 from toolkit.image_utils import show_tensors, show_latents
 from toolkit.ip_adapter import IPAdapter
 from toolkit.custom_adapter import CustomAdapter
+from toolkit.inverse_dop import build_peer_caption, compute_inverse_dop_loss, _unwrap_tensor
 from toolkit.memory_management import sync_grad_transfers
 from toolkit.print import print_acc
 from toolkit.prompt_utils import PromptEmbeds, concat_prompt_embeds
@@ -85,21 +86,31 @@ class SDTrainer(BaseSDTrainProcess):
         # fallback class-only embeds for when the text encoder is unloaded and
         # per item DOP embeds were not cached to disk
         self.cached_dop_class_embeds: Optional[PromptEmbeds] = None
+        self.cached_dop_class_embeds_map: dict = {}
+        self.cached_peer_token_embeds_map: dict = {}
         
         self.dfe: Optional[DiffusionFeatureExtractor] = None
         self.unconditional_embeds = None
         
         if self.train_config.diff_output_preservation:
-            # datasets can have their own trigger words, the global one is copied to them if not set
+            # datasets can have their own trigger words or concept tokens
             has_dataset_trigger = any(
-                dataset.trigger_word is not None for dataset in self.dataset_configs
+                (getattr(dataset, 'concept_token', None) is not None or dataset.trigger_word is not None)
+                for dataset in self.dataset_configs
+                if not dataset.is_reg
             )
             if self.trigger_word is None and not has_dataset_trigger:
-                raise ValueError("diff_output_preservation requires a trigger_word to be set")
+                raise ValueError("diff_output_preservation requires a trigger_word or dataset concept_token to be set")
             if self.network_config is None:
                 raise ValueError("diff_output_preservation requires a network to be set")
             if self.train_config.train_text_encoder:
                 raise ValueError("diff_output_preservation is not supported with train_text_encoder")
+
+        if self.train_config.inverse_dop:
+            if self.network_config is None:
+                raise ValueError("inverse_dop requires a network to be set")
+            if self.train_config.train_text_encoder:
+                raise ValueError("inverse_dop is not supported with train_text_encoder")
         
         if self.train_config.blank_prompt_preservation:
             if self.network_config is None:
@@ -381,9 +392,41 @@ class SDTrainer(BaseSDTrainProcess):
                 self.cached_blank_embeds = self.encode_static_prompt("")
                 if self.trigger_word is not None:
                     self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
-                if self.train_config.diff_output_preservation:
-                    self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
-                    self.diff_output_preservation_embeds = self.cached_dop_class_embeds
+                if self.train_config.diff_output_preservation or self.train_config.inverse_dop:
+                    unique_dop_classes = []
+                    seen_dop_classes = set()
+                    candidate_classes = [self.train_config.diff_output_preservation_class] + [
+                        getattr(ds, 'diff_output_preservation_class', '')
+                        for ds in self.dataset_configs
+                        if not ds.is_reg
+                    ]
+                    for cls_str in candidate_classes:
+                        s = (cls_str or '').strip()
+                        if s and s not in seen_dop_classes:
+                            seen_dop_classes.add(s)
+                            unique_dop_classes.append(s)
+                    for cls_str in unique_dop_classes:
+                        self.cached_dop_class_embeds_map[cls_str] = self.encode_static_prompt(cls_str)
+                    global_cls = (self.train_config.diff_output_preservation_class or '').strip()
+                    if global_cls in self.cached_dop_class_embeds_map:
+                        self.cached_dop_class_embeds = self.cached_dop_class_embeds_map[global_cls]
+                    elif unique_dop_classes:
+                        self.cached_dop_class_embeds = self.cached_dop_class_embeds_map[unique_dop_classes[0]]
+                    if self.train_config.diff_output_preservation:
+                        self.diff_output_preservation_embeds = self.cached_dop_class_embeds
+                if self.train_config.inverse_dop:
+                    unique_peers = []
+                    seen_peers = set()
+                    for ds in self.dataset_configs:
+                        if ds.is_reg:
+                            continue
+                        for peer in (getattr(ds, 'inverse_dop_peer_tokens', None) or []):
+                            s = (peer or '').strip()
+                            if s and s not in seen_peers:
+                                seen_peers.add(s)
+                                unique_peers.append(s)
+                    for peer in unique_peers:
+                        self.cached_peer_token_embeds_map[peer] = self.encode_static_prompt(peer)
                 
                 self.cache_sample_prompts()
                 
@@ -1425,6 +1468,170 @@ class SDTrainer(BaseSDTrainProcess):
                 self.network.is_active = was_network_active
         return prior_pred
 
+    def _get_batch_dop_class_embeds(
+        self,
+        file_items: List[FileItemDTO],
+        dtype,
+    ) -> Optional[PromptEmbeds]:
+        if not file_items:
+            return self.cached_dop_class_embeds
+        embeds_list = []
+        for fi in file_items:
+            ds_cfg = getattr(fi, 'dataset_config', None)
+            cls_str = (getattr(ds_cfg, 'diff_output_preservation_class', '') or '').strip()
+            if not cls_str and self.train_config.diff_output_preservation:
+                cls_str = (self.train_config.diff_output_preservation_class or '').strip()
+            cached = self.cached_dop_class_embeds_map.get(cls_str) if cls_str else None
+            if cached is None and self.train_config.diff_output_preservation:
+                cached = self.cached_dop_class_embeds
+            if cached is None:
+                return None
+            embeds_list.append(cached.clone().detach().to(self.device_torch, dtype=dtype))
+        if not embeds_list:
+            return None
+        padding_side = getattr(file_items[0], 'te_padding_side', 'right')
+        return concat_prompt_embeds(embeds_list, padding_side=padding_side)
+
+    def _resolve_inverse_dop_peer_embeds(
+        self,
+        batch: DataLoaderBatchDTO,
+        sub_file_items: List[FileItemDTO],
+        peer_tokens: List[str],
+        conditioned_prompts: List[str],
+        prompt_2: Optional[List[str]],
+        prompt_kwargs: dict,
+        dtype,
+        item_indices: Optional[List[int]] = None,
+    ) -> Optional[PromptEmbeds]:
+        cached_batch_embeds = batch.get_inverse_dop_prompt_embeds(
+            peer_tokens, item_indices=item_indices
+        )
+        if cached_batch_embeds is not None:
+            return cached_batch_embeds.clone().detach().to(self.device_torch, dtype=dtype)
+
+        if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:
+            embeds_list = []
+            for peer in peer_tokens:
+                cached_peer = self.cached_peer_token_embeds_map.get(peer)
+                if cached_peer is None:
+                    return None
+                embeds_list.append(cached_peer.clone().detach().to(self.device_torch, dtype=dtype))
+            if not embeds_list:
+                return None
+            padding_side = getattr(sub_file_items[0], 'te_padding_side', 'right') if sub_file_items else 'right'
+            return concat_prompt_embeds(embeds_list, padding_side=padding_side)
+
+        with torch.no_grad():
+            peer_prompts = []
+            for p, fi, peer in zip(conditioned_prompts, sub_file_items, peer_tokens):
+                tok = (
+                    getattr(fi, 'concept_token', None)
+                    or getattr(fi, 'trigger_word', None)
+                    or self.trigger_word
+                )
+                peer_prompts.append(build_peer_caption(p, tok, peer))
+            peer_prompts_2 = None
+            if prompt_2 is not None:
+                peer_prompts_2 = []
+                for p2, fi, peer in zip(prompt_2, sub_file_items, peer_tokens):
+                    tok = (
+                        getattr(fi, 'concept_token', None)
+                        or getattr(fi, 'trigger_word', None)
+                        or self.trigger_word
+                    )
+                    peer_prompts_2.append(build_peer_caption(p2, tok, peer))
+            return self.sd.encode_prompt(
+                peer_prompts,
+                peer_prompts_2,
+                dropout_prob=0.0,
+                long_prompts=self.do_long_prompts,
+                **prompt_kwargs,
+            ).to(self.device_torch, dtype=dtype).detach()
+
+    def _predict_inverse_dop_teacher(
+        self,
+        noisy_latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        peer_embeds: PromptEmbeds,
+        unconditional_embeds: Optional[PromptEmbeds],
+        batch: DataLoaderBatchDTO,
+        pred_kwargs: dict,
+        dtype,
+    ):
+        teacher_source = self.train_config.inverse_dop_teacher_source
+        was_unet_training = self.sd.unet.training
+        self.sd.unet.eval()
+        try:
+            with torch.no_grad():
+                latents_in = noisy_latents.to(self.device_torch, dtype=dtype).detach()
+                embeds_in = peer_embeds.to(self.device_torch, dtype=dtype).detach()
+                uncond_in = (
+                    unconditional_embeds.to(self.device_torch, dtype=dtype).detach()
+                    if unconditional_embeds is not None
+                    else None
+                )
+                if teacher_source == 'base':
+                    was_network_active = False
+                    if self.network is not None:
+                        was_network_active = self.network.is_active
+                        self.network.is_active = False
+                    try:
+                        neg_pred = self.predict_noise(
+                            noisy_latents=latents_in,
+                            timesteps=timesteps,
+                            conditional_embeds=embeds_in,
+                            unconditional_embeds=uncond_in,
+                            batch=batch,
+                            **pred_kwargs,
+                        )
+                    finally:
+                        if self.network is not None:
+                            self.network.is_active = was_network_active
+                elif teacher_source == 'lora':
+                    neg_pred = self.predict_noise(
+                        noisy_latents=latents_in,
+                        timesteps=timesteps,
+                        conditional_embeds=embeds_in,
+                        unconditional_embeds=uncond_in,
+                        batch=batch,
+                        **pred_kwargs,
+                    )
+                elif teacher_source == 'ema':
+                    if self.ema is None:
+                        return None
+                    try:
+                        with self.ema.average_parameters():
+                            neg_pred = self.predict_noise(
+                                noisy_latents=latents_in,
+                                timesteps=timesteps,
+                                conditional_embeds=embeds_in,
+                                unconditional_embeds=uncond_in,
+                                batch=batch,
+                                **pred_kwargs,
+                            )
+                    finally:
+                        self.ema.collected_params = None
+                elif teacher_source == 'periodic_snapshot':
+                    inv_state = getattr(self, 'inverse_dop_state', None)
+                    if inv_state is None or not inv_state.snapshot.has_snapshot:
+                        return None
+                    snap_params = self._get_inverse_dop_trainable_params()
+                    with inv_state.snapshot.apply_to(snap_params):
+                        neg_pred = self.predict_noise(
+                            noisy_latents=latents_in,
+                            timesteps=timesteps,
+                            conditional_embeds=embeds_in,
+                            unconditional_embeds=uncond_in,
+                            batch=batch,
+                            **pred_kwargs,
+                        )
+                else:
+                    raise ValueError(f"Unsupported inverse_dop_teacher_source: {teacher_source}")
+                return neg_pred.detach()
+        finally:
+            if was_unet_training:
+                self.sd.unet.train()
+
     def before_unet_predict(self):
         pass
 
@@ -1739,6 +1946,24 @@ class SDTrainer(BaseSDTrainProcess):
             #     if prompt_2 is not None:
             #         prompt_2 = prompt_2 + [self.train_config.negative_prompt for x in range(len(prompt_2))]
 
+            sub_item_indices = [_sub_idx] if self.train_config.single_item_batching else None
+            sub_file_items = [batch.file_items[_sub_idx]] if self.train_config.single_item_batching else batch.file_items
+            if self.train_config.inverse_dop and not self.train_config.diff_output_preservation:
+                self.diff_output_preservation_embeds = None
+            need_dop_embeds = (not is_reg) and (
+                self.train_config.diff_output_preservation
+                or (
+                    self.train_config.inverse_dop
+                    and (
+                        batch.dop_prompt_embeds is not None
+                        or any(
+                            bool((getattr(getattr(fi, 'dataset_config', None), 'diff_output_preservation_class', '') or '').strip())
+                            for fi in sub_file_items
+                        )
+                    )
+                )
+            )
+
             with (network):
                 # encode clip adapter here so embeds are active for tokenizer
                 if self.adapter and isinstance(self.adapter, ClipVisionAdapter):
@@ -1808,15 +2033,27 @@ class SDTrainer(BaseSDTrainProcess):
                                     [unconditional_embeds] * noisy_latents.shape[0]
                                 )
 
-                            if self.train_config.diff_output_preservation:
-                                if batch.dop_prompt_embeds is not None:
-                                    # cached to disk with the trigger word replaced per dataset
-                                    self.diff_output_preservation_embeds = batch.dop_prompt_embeds.clone().detach().to(
+                            if need_dop_embeds:
+                                sub_dop_embeds = None
+                                if self.train_config.single_item_batching:
+                                    fi_dop = getattr(sub_file_items[0], 'dop_prompt_embeds', None) if sub_file_items else None
+                                    if fi_dop is not None:
+                                        sub_dop_embeds = fi_dop
+                                    elif batch.dop_prompt_embeds is not None and len(batch.file_items) == 1:
+                                        sub_dop_embeds = batch.dop_prompt_embeds
+                                elif batch.dop_prompt_embeds is not None:
+                                    sub_dop_embeds = batch.dop_prompt_embeds
+
+                                if sub_dop_embeds is not None:
+                                    # cached to disk with the concept/trigger token replaced per dataset
+                                    self.diff_output_preservation_embeds = sub_dop_embeds.clone().detach().to(
                                         self.device_torch, dtype=dtype
                                     )
                                 else:
-                                    # no per item cache, fall back to the class only embeds
-                                    self.diff_output_preservation_embeds = self.cached_dop_class_embeds
+                                    # no per item cache, fall back to per-dataset or global class only embeds
+                                    self.diff_output_preservation_embeds = self._get_batch_dop_class_embeds(
+                                        sub_file_items, dtype
+                                    )
 
                             if isinstance(self.adapter, CustomAdapter):
                                 self.adapter.is_unconditional_run = False
@@ -1884,17 +2121,25 @@ class SDTrainer(BaseSDTrainProcess):
                                 if isinstance(self.adapter, CustomAdapter):
                                     self.adapter.is_unconditional_run = False
                             
-                            if self.train_config.diff_output_preservation:
-                                # datasets can have their own trigger words, replace per item
+                            if need_dop_embeds:
+                                # datasets can have their own concept tokens and DOP classes, replace per item
                                 def replace_trigger_with_class(prompt, file_item):
-                                    trigger = file_item.trigger_word if file_item.trigger_word is not None else self.trigger_word
-                                    if trigger is None:
+                                    ds_cfg = getattr(file_item, 'dataset_config', None)
+                                    cls_str = (getattr(ds_cfg, 'diff_output_preservation_class', '') or '').strip()
+                                    if not cls_str:
+                                        cls_str = (self.train_config.diff_output_preservation_class or '').strip()
+                                    trigger = (
+                                        getattr(file_item, 'concept_token', None)
+                                        or getattr(file_item, 'trigger_word', None)
+                                        or self.trigger_word
+                                    )
+                                    if trigger is None or not cls_str:
                                         return prompt
-                                    return prompt.replace(trigger, self.train_config.diff_output_preservation_class)
-                                dop_prompts = [replace_trigger_with_class(p, fi) for p, fi in zip(conditioned_prompts, batch.file_items)]
+                                    return prompt.replace(trigger, cls_str)
+                                dop_prompts = [replace_trigger_with_class(p, fi) for p, fi in zip(conditioned_prompts, sub_file_items)]
                                 dop_prompts_2 = None
                                 if prompt_2 is not None:
-                                    dop_prompts_2 = [replace_trigger_with_class(p, fi) for p, fi in zip(prompt_2, batch.file_items)]
+                                    dop_prompts_2 = [replace_trigger_with_class(p, fi) for p, fi in zip(prompt_2, sub_file_items)]
                                 self.diff_output_preservation_embeds = self.sd.encode_prompt(
                                     dop_prompts, dop_prompts_2,
                                     dropout_prob=self.train_config.prompt_dropout_prob,
@@ -2094,12 +2339,20 @@ class SDTrainer(BaseSDTrainProcess):
                     if guidance_type == 'tnt':
                         do_guidance_prior = True
 
+                need_inverse_dop_prior = (
+                    self.train_config.inverse_dop
+                    and not is_reg
+                    and self.diff_output_preservation_embeds is not None
+                )
                 if ((
-                        has_adapter_img and self.assistant_adapter and match_adapter_assist) or self.do_prior_prediction or do_guidance_prior or do_reg_prior or do_inverted_masked_prior or self.train_config.correct_pred_norm):
+                        has_adapter_img and self.assistant_adapter and match_adapter_assist) or self.do_prior_prediction or do_guidance_prior or do_reg_prior or do_inverted_masked_prior or self.train_config.correct_pred_norm or need_inverse_dop_prior):
                     with self.timer('prior predict'):
                         prior_embeds_to_use = conditional_embeds
-                        # use diff_output_preservation embeds if doing dfe
-                        if self.train_config.diff_output_preservation:
+                        # use diff_output_preservation embeds if doing dfe or class-anchored inverse DOP
+                        if (
+                            (self.train_config.diff_output_preservation or need_inverse_dop_prior)
+                            and self.diff_output_preservation_embeds is not None
+                        ):
                             prior_embeds_to_use = self.diff_output_preservation_embeds.expand_to_batch(noisy_latents.shape[0])
                         
                         if self.train_config.blank_prompt_preservation:
@@ -2243,6 +2496,8 @@ class SDTrainer(BaseSDTrainProcess):
                             next_sample_noise = (stepped_latents - (1.0 - t_01) * original_samples) / t_01
                             noise = next_sample_noise
                             timesteps = stepped_timesteps
+                inv_dop_neg_pred = None
+                inv_dop_peer_embeds = None
                 # do a prior pred if we have an unconditional image, we will swap out the giadance later
                 if batch.unconditional_latents is not None or self.do_guided_loss:
                     # do guided loss
@@ -2274,6 +2529,71 @@ class SDTrainer(BaseSDTrainProcess):
                         prior_pred=prior_pred,
                     )
                 else:
+                    if (
+                        self.train_config.inverse_dop
+                        and not is_reg
+                        and (
+                            self.train_config.inverse_dop_multiplier > 0.0
+                            or self.train_config.inverse_dop_preserve_negative
+                        )
+                    ):
+                        teacher_src = self.train_config.inverse_dop_teacher_source
+                        inv_state = getattr(self, 'inverse_dop_state', None)
+                        teacher_ready = True
+                        if teacher_src == 'ema' and self.ema is None:
+                            teacher_ready = False
+                        elif teacher_src == 'periodic_snapshot' and (
+                            inv_state is None or not inv_state.snapshot.has_snapshot
+                        ):
+                            teacher_ready = False
+
+                        if teacher_ready:
+                            selected_peers = []
+                            for fi in sub_file_items:
+                                ds_cfg = getattr(fi, 'dataset_config', None)
+                                candidates = list(getattr(ds_cfg, 'inverse_dop_peer_tokens', None) or [])
+                                if inv_state is not None:
+                                    chosen = inv_state.select_ready_peer(
+                                        candidates=candidates,
+                                        step_num=self.step_num,
+                                        start_step=self.train_config.inverse_dop_start_step,
+                                        peer_min_steps=self.train_config.inverse_dop_peer_min_steps,
+                                    )
+                                elif (
+                                    candidates
+                                    and self.step_num >= self.train_config.inverse_dop_start_step
+                                    and self.train_config.inverse_dop_peer_min_steps == 0
+                                ):
+                                    chosen = candidates[0]
+                                else:
+                                    chosen = None
+                                if chosen is None:
+                                    selected_peers = []
+                                    break
+                                selected_peers.append(chosen)
+
+                            if len(selected_peers) == len(sub_file_items) and len(selected_peers) > 0:
+                                inv_dop_peer_embeds = self._resolve_inverse_dop_peer_embeds(
+                                    batch=batch,
+                                    sub_file_items=sub_file_items,
+                                    peer_tokens=selected_peers,
+                                    conditioned_prompts=conditioned_prompts,
+                                    prompt_2=prompt_2,
+                                    prompt_kwargs=prompt_kwargs,
+                                    dtype=dtype,
+                                    item_indices=sub_item_indices,
+                                )
+                                if inv_dop_peer_embeds is not None:
+                                    inv_dop_neg_pred = self._predict_inverse_dop_teacher(
+                                        noisy_latents=noisy_latents,
+                                        timesteps=timesteps,
+                                        peer_embeds=inv_dop_peer_embeds,
+                                        unconditional_embeds=unconditional_embeds,
+                                        batch=batch,
+                                        pred_kwargs=pred_kwargs,
+                                        dtype=dtype,
+                                    )
+
                     with self.timer('predict_unet'):
                         noise_pred = self.predict_noise(
                             noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
@@ -2291,7 +2611,11 @@ class SDTrainer(BaseSDTrainProcess):
                         prior_to_calculate_loss = prior_pred
                         # if we are doing diff_output_preservation and not noing inverted masked prior
                         # then we need to send none here so it will not target the prior
-                        doing_preservation = self.train_config.diff_output_preservation or self.train_config.blank_prompt_preservation
+                        doing_preservation = (
+                            self.train_config.diff_output_preservation
+                            or self.train_config.blank_prompt_preservation
+                            or need_inverse_dop_prior
+                        )
                         if doing_preservation and not do_inverted_masked_prior:
                             prior_to_calculate_loss = None
                         
@@ -2345,6 +2669,31 @@ class SDTrainer(BaseSDTrainProcess):
 
                         loss = loss + preservation_loss
 
+                    if inv_dop_neg_pred is not None and self.train_config.inverse_dop_multiplier > 0.0:
+                        inv_anchor = (
+                            prior_pred
+                            if (
+                                prior_pred is not None
+                                and (
+                                    self.diff_output_preservation_embeds is not None
+                                    or self.train_config.blank_prompt_preservation
+                                )
+                            )
+                            else None
+                        )
+                        inv_loss, inv_diag = compute_inverse_dop_loss(
+                            pos_pred=noise_pred,
+                            neg_pred=inv_dop_neg_pred,
+                            anchor_pred=inv_anchor,
+                            mode=self.train_config.inverse_dop_mode,
+                            margin=self.train_config.inverse_dop_margin,
+                            min_delta_norm=self.train_config.inverse_dop_min_delta_norm,
+                        )
+                        self.additional_logs.update(inv_diag)
+                        if not self.train_config.diff_output_preservation and not self.train_config.blank_prompt_preservation:
+                            self.additional_logs['loss/normal'] = loss.item()
+                        loss = loss + inv_loss * float(self.train_config.inverse_dop_multiplier)
+
                 # check if nan
                 if not torch.isfinite(loss):
                     print_acc("loss is nan")
@@ -2363,6 +2712,41 @@ class SDTrainer(BaseSDTrainProcess):
                     # loss.backward()
                     # else:
                     self.accelerator.backward(loss * accum_scale if accum_scale != 1.0 else loss)
+
+                    if (
+                        inv_dop_neg_pred is not None
+                        and inv_dop_peer_embeds is not None
+                        and self.train_config.inverse_dop_preserve_negative
+                        and self.train_config.inverse_dop_preserve_multiplier > 0.0
+                    ):
+                        do_preserve_neg = (
+                            self.train_config.inverse_dop_preserve_prob >= 1.0
+                            or random.random() < self.train_config.inverse_dop_preserve_prob
+                        )
+                        if do_preserve_neg:
+                            preserve_neg_pred = self.predict_noise(
+                                noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
+                                timesteps=timesteps,
+                                conditional_embeds=inv_dop_peer_embeds.to(self.device_torch, dtype=dtype),
+                                unconditional_embeds=unconditional_embeds,
+                                batch=batch,
+                                **pred_kwargs,
+                            )
+                            preserve_neg_loss = (
+                                torch.nn.functional.mse_loss(
+                                    _unwrap_tensor(preserve_neg_pred).float(),
+                                    _unwrap_tensor(inv_dop_neg_pred).detach().float(),
+                                )
+                                * float(self.train_config.inverse_dop_preserve_multiplier)
+                            )
+                            self.additional_logs['loss/inverse_dop_preserve'] = float(
+                                preserve_neg_loss.detach().item()
+                            )
+                            if torch.isfinite(preserve_neg_loss):
+                                preserve_scaled = preserve_neg_loss * loss_multiplier.mean()
+                                self.accelerator.backward(
+                                    preserve_scaled * accum_scale if accum_scale != 1.0 else preserve_scaled
+                                )
 
         return loss.detach()
         # flush()

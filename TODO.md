@@ -96,18 +96,18 @@ Layer independent per-dataset loss measurement, early timestep normalization, an
 
 ## Phase 3: Per-Dataset Concept Tokens & Multi-Concept Inverse DOP (`inverse_dop`)
 
-Enable *"Tony IS Tony, IS a man, and IS NOT Jim"* across multiple concepts in one LoRA using bounded contrastive losses and per-dataset token resolution.
+Enable *"Tony IS Tony, IS a man, and IS NOT Jim"* across multiple concepts in one LoRA using bounded contrastive losses and per-dataset token resolution. *(Implemented and CPU-verified via `testing/test_inverse_dop.py`; cloud GPU smoke and convergence ablations run in Phase 5.)*
 
 ### 3A. Per-Dataset Concept Token & DOP Migration
-- [ ] Resolve each non-reg dataset's effective concept token automatically in priority order:
+- [x] Resolve each non-reg dataset's effective concept token automatically in priority order:
   1. `dataset.trigger_word`
   2. `dataset.default_caption` *(when non-empty)*
   3. Global `trigger_word`
-- [ ] Support per-dataset `diff_output_preservation_class` override (update `jobs/process/BaseSDTrainProcess.py:159-163` so global `train.diff_output_preservation_class` only fills empty dataset overrides instead of overwriting them).
-- [ ] Update `SDTrainer.__init__()` (`extensions_built_in/sd_trainer/SDTrainer.py:92-103`) DOP validation so DOP succeeds without a global `trigger_word` whenever datasets have resolved tokens.
+- [x] Support per-dataset `diff_output_preservation_class` override (update `jobs/process/BaseSDTrainProcess.py` so global `train.diff_output_preservation_class` only fills empty non-reg dataset overrides instead of overwriting them).
+- [x] Update `SDTrainer.__init__()` (`extensions_built_in/sd_trainer/SDTrainer.py`) DOP validation so DOP succeeds without a global `trigger_word` whenever datasets have resolved tokens.
 
 ### 3B. Config Schema & Disk Caching (`AdvancedPromptEmbeds` / Qwen-Image-2.1)
-- [ ] Add Inverse DOP options in `toolkit/config_modules.py` and `validate_configs()`:
+- [x] Add Inverse DOP options in `toolkit/config_modules.py` and `validate_configs()`:
   - `inverse_dop: bool = False`
   - `inverse_dop_auto_peers: bool = True` (automatically exclude other non-reg datasets' resolved tokens; supports explicit `inverse_dop_tokens` too)
   - `inverse_dop_teacher_source: Literal['ema', 'lora', 'periodic_snapshot', 'base'] = 'ema'`
@@ -118,30 +118,31 @@ Enable *"Tony IS Tony, IS a man, and IS NOT Jim"* across multiple concepts in on
   - `inverse_dop_min_delta_norm: float = 0.05` (cold-start norm gate)
   - `inverse_dop_snapshot_every: int = 200` (explicit interval when using `periodic_snapshot`)
   - `inverse_dop_preserve_negative: bool = False`, `inverse_dop_preserve_multiplier: float = 0.5`, `inverse_dop_preserve_prob: float = 1.0`
-- [ ] Extend `toolkit/dataloader_mixins.py`, `toolkit/lazy_file_list.py`, and `toolkit/data_transfer_object/data_loader.py` to cache peer-substituted captions (`caption_inverse_dop[peer]`) on disk alongside `caption` and `caption_dop`, preserving `AdvancedPromptEmbeds` (`attention_mask`, `image_slot_mask`, `frozen_dtype_keys`) for Qwen-Image-2.1, plus on-the-fly fallback when `cache_text_embeddings` is false.
+- [x] Extend `toolkit/dataloader_mixins.py`, `toolkit/lazy_file_list.py`, `toolkit/prompt_utils.py`, and `toolkit/data_transfer_object/data_loader.py` to cache peer-substituted captions (`caption_inverse_dop[peer]`) on disk alongside `caption` and `caption_dop`, preserving `AdvancedPromptEmbeds` (`attention_mask`, `image_slot_mask`, `frozen_dtype_keys`) and deterministic `.safetensors` handle closure, plus on-the-fly fallback when `cache_text_embeddings` is false.
 
 ### 3C. Bounded Inverse DOP Core & Autograd Verification
-- [ ] Create architecture-agnostic `toolkit/inverse_dop.py`:
-  - Compute class-subtracted prediction residuals (treated explicitly as experimentally testable rather than guaranteed pure identity vectors) and three bounded losses (`margin_repulsion`, `orthogonal_delta`, `negative_guidance_target`), plus cold-start norm gating and diagnostic metrics (`loss/inverse_dop`, `inverse_dop/cosine_to_neg`, `inverse_dop/dist_to_neg`, `inverse_dop/peer_delta_norm`).
-- [ ] Integrate into `extensions_built_in/sd_trainer/SDTrainer.py`:
+- [x] Create architecture-agnostic `toolkit/inverse_dop.py`:
+  - Compute class-subtracted prediction residuals (treated explicitly as experimentally testable rather than guaranteed pure identity vectors) and three bounded losses (`margin_repulsion`, `orthogonal_delta`, `negative_guidance_target`), plus cold-start norm gating and diagnostic metrics (`loss/inverse_dop`, `inverse_dop/cosine_to_neg`, `inverse_dop/dist_to_neg`, `inverse_dop/peer_delta_norm`, `inverse_dop/active_fraction`).
+- [x] Integrate into `extensions_built_in/sd_trainer/SDTrainer.py` and `jobs/process/BaseSDTrainProcess.py`:
   - Reuse DOP's frozen base prior pass and primary `noise_pred`.
   - Verify `ema.average_parameters()`, `periodic_snapshot`, and `base` (`network.is_active = False`) weight substitutions **never** invalidate the active autograd graph and **always** restore exact active training weights before `.backward()`.
   - Ensure peer predictions are strictly detached (`torch.no_grad()` / `.detach()`).
-  - Verify compatibility with `qwen_image_2` and `qwen_image_2:turbo` (`assistant_lora` remains active when `network.is_active = False`).
+  - Verify compatibility with `qwen_image_2` and `qwen_image_2:turbo` (`assistant_lora` remains active when `network.is_active = False`, verified on mock Turbo adapter in CPU suite; live cloud GPU check in Phase 5).
   - Support optional isolated `.backward()` for `inverse_dop_preserve_negative` to keep peak activation VRAM flat.
-- [ ] Add `config/examples/train_lora_qwen_image_21_multichar.yaml`.
-- [ ] Write CPU unit tests in `testing/test_inverse_dop.py`:
+- [x] Add `config/examples/train_lora_qwen_image_21_multichar.yaml`.
+- [x] Write CPU unit tests in `testing/test_inverse_dop.py`:
   - Token fallback resolution & per-dataset DOP class override.
-  - Gradient direction, margin stopping condition (`margin_repulsion` zero grad past margin), and 200-step boundedness (zero NaN/explosion).
+  - Gradient direction, margin stopping condition (`margin_repulsion` / `orthogonal_delta` zero grad past margin), and 200-step boundedness (zero NaN/explosion).
   - Autograd graph integrity & weight restoration under `ema` / `periodic_snapshot` / `base` teacher swaps.
   - Cross-architecture/resolution loss scaling sanity and same-class vs mixed-class behavior.
-  - Cached vs on-the-fly peer embedding resolution.
+  - Cached `AdvancedPromptEmbeds` (with handle closure check) vs on-the-fly peer embedding resolution.
+  - End-to-end `SDTrainer.train_single_accumulation` verification + SD 1.5 `arch` normalization (`sd15` / `sd1.5` -> `sd1`).
 
 ---
 
 ## Phase 4: Job-Creation Web UI Controls (`ui/`)
 
-- [ ] Update TypeScript types in `ui/src/types.ts` (`DatasetConfig`, `DatasetRotationConfig`, `TrainConfig`).
+- [x] Update TypeScript types in `ui/src/types.ts` (`DatasetConfig`, `DatasetRotationConfig`, `TrainConfig`).
 - [ ] Update defaults in `ui/src/app/jobs/new/jobConfig.ts`.
 - [ ] Add UI controls in `ui/src/app/jobs/new/SimpleJob.tsx`:
   - Per-dataset card: `Trigger Word`, `DOP Class Override`, `Shard Size` / `Num Shards`, and per-dataset `Rotation` settings (`manual` / `fixed_interval` / `plateau` / `slope` / etc.).

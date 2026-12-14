@@ -72,7 +72,10 @@ OUTPUT_EXT = {"image": "png", "video": "mp4", "audio": "mp3"}
 
 def get_arch_entry(arch: str) -> dict:
     # variant suffixes ("zimage:turbo") share the base arch's entry
-    entry = ARCH_REGISTRY.get(arch) or ARCH_REGISTRY.get(arch.split(":")[0], GENERIC)
+    base_arch = arch.split(":")[0]
+    if base_arch in ("sd15", "sd1.5"):
+        base_arch = "sd1"
+    entry = ARCH_REGISTRY.get(arch) or ARCH_REGISTRY.get(base_arch, GENERIC)
     return {
         "arch": arch,
         "modality": entry.get("modality", "image"),

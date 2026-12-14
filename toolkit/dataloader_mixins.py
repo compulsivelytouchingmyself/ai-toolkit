@@ -231,6 +231,8 @@ def get_batch_signature(config: 'DatasetConfig') -> tuple:
         config.do_audio,
         config.guidance_type,
         config.diff_output_preservation,
+        getattr(config, 'inverse_dop', False),
+        tuple(getattr(config, 'inverse_dop_peer_tokens', []) or []),
         len(config.extra_values),
     )
 
@@ -469,12 +471,15 @@ class CaptionProcessingDTOMixin:
             self.caption_short: str = None
             # caption with the trigger word replaced by the diff output preservation class
             self.caption_dop: str = None
+            # peer-substituted captions for Inverse DOP keyed by peer token
+            self.caption_inverse_dop: Dict[str, str] = {}
             # D-OPSD teacher caption (trigger word replaced by <Picture 1>/<Video 1>)
             self.caption_dopsd: str = None
 
             dataset_config: DatasetConfig = kwargs.get('dataset_config', None)
             self.extra_values: List[float] = dataset_config.extra_values
             self.trigger_word = dataset_config.trigger_word
+            self.concept_token: Union[str, None] = getattr(dataset_config, 'concept_token', None) or self.trigger_word
 
     # todo allow for loading from sd-scripts style dict
     def load_caption(self: 'FileItemDTO', caption_dict: Union[dict, None]=None):
@@ -519,20 +524,35 @@ class CaptionProcessingDTOMixin:
         self.caption = self.get_caption()
         if self.raw_caption_short is not None:
             self.caption_short = self.get_caption(short_caption=True)
-        if self.dataset_config.diff_output_preservation:
-            # replace this dataset's trigger word with the preservation class.
+        effective_token = self.concept_token or self.trigger_word
+        need_dop = self.dataset_config.diff_output_preservation or (
+            getattr(self.dataset_config, 'inverse_dop', False)
+            and bool(getattr(self.dataset_config, 'diff_output_preservation_class', ''))
+        )
+        if need_dop:
+            # replace this dataset's concept/trigger token with the preservation class.
             # do it on the final caption so token order matches the normal caption
             self.caption_dop = self.caption
-            if self.trigger_word is not None:
+            if effective_token is not None:
                 self.caption_dop = self.caption.replace(
-                    self.trigger_word, self.dataset_config.diff_output_preservation_class
+                    effective_token, self.dataset_config.diff_output_preservation_class
                 )
+        self.caption_inverse_dop = {}
+        if (
+            getattr(self.dataset_config, 'inverse_dop', False)
+            and getattr(self.dataset_config, 'inverse_dop_peer_tokens', None)
+        ):
+            from toolkit.inverse_dop import build_peer_caption
+            self.caption_inverse_dop = {
+                peer: build_peer_caption(self.caption, effective_token, peer)
+                for peer in self.dataset_config.inverse_dop_peer_tokens
+            }
         if getattr(self, 'dopsd_self_ref', False):
             # trigger word -> the self-reference token, or the token prepended
             # when there is no trigger word
-            if self.trigger_word is not None:
+            if effective_token is not None:
                 self.caption_dopsd = self.caption.replace(
-                    self.trigger_word, self.get_dopsd_ref_token()
+                    effective_token, self.get_dopsd_ref_token()
                 )
             else:
                 self.caption_dopsd = f"{self.get_dopsd_ref_token()} {self.caption}".strip()
@@ -2368,6 +2388,11 @@ class TextEmbeddingFileItemDTOMixin:
         # diff output preservation embeds (caption with trigger word replaced by class)
         self.dop_prompt_embeds: Union[PromptEmbeds, None] = None
         self._dop_text_embedding_path: Union[str, None] = None
+        # Inverse DOP peer prompt embeds and resolved cache paths keyed by peer token
+        self._inverse_dop_text_embedding_paths: Dict[str, str] = {}
+        self._inverse_dop_blank_text_embedding_paths: Dict[str, str] = {}
+        self._active_inverse_dop_embed_paths: Dict[str, str] = {}
+        self.inverse_dop_prompt_embeds_by_peer: Dict[str, PromptEmbeds] = {}
         # blank caption embeds used for caption dropout when caching text embeddings
         self._blank_text_embedding_path: Union[str, None] = None
         # DOP embeds for dropout steps (dropout caption with trigger replaced by class)
@@ -2465,13 +2490,17 @@ class TextEmbeddingFileItemDTOMixin:
         return ''
 
     def get_dop_dropout_caption(self: 'FileItemDTO'):
-        # live encoding replaces the trigger word with the preservation class on the
+        # live encoding replaces the concept/trigger token with the preservation class on the
         # dropped caption (class only), so the cached DOP dropout caption must match
         dropout_caption = self.get_dropout_caption()
-        if self.trigger_word is not None:
-            return dropout_caption.replace(
-                self.trigger_word, self.dataset_config.diff_output_preservation_class
-            )
+        effective_token = getattr(self, 'concept_token', None) or self.trigger_word
+        if effective_token is not None:
+            if effective_token in dropout_caption:
+                return dropout_caption.replace(
+                    effective_token, self.dataset_config.diff_output_preservation_class
+                )
+            elif getattr(self.dataset_config, 'diff_output_preservation_class', ''):
+                return self.dataset_config.diff_output_preservation_class
         return dropout_caption
 
     def get_dop_blank_text_embedding_path(self: 'FileItemDTO', recalculate=False):
@@ -2487,6 +2516,43 @@ class TextEmbeddingFileItemDTOMixin:
 
         return self._dop_blank_text_embedding_path
 
+    def get_inverse_dop_text_embedding_path(self: 'FileItemDTO', peer_token: str, recalculate=False) -> str:
+        if peer_token in self._inverse_dop_text_embedding_paths and not recalculate:
+            return self._inverse_dop_text_embedding_paths[peer_token]
+        if self.caption is None:
+            self.load_caption()
+        peer_caption = self.caption_inverse_dop.get(peer_token)
+        if peer_caption is None:
+            from toolkit.inverse_dop import build_peer_caption
+            effective_token = getattr(self, 'concept_token', None) or self.trigger_word
+            peer_caption = build_peer_caption(self.caption, effective_token, peer_token)
+        path = self._build_text_embedding_path(caption_override=peer_caption)
+        self._inverse_dop_text_embedding_paths[peer_token] = path
+        return path
+
+    def get_inverse_dop_text_embedding_paths(self: 'FileItemDTO', recalculate=False) -> Dict[str, str]:
+        peer_tokens = list(getattr(self.dataset_config, 'inverse_dop_peer_tokens', None) or [])
+        return {
+            peer: self.get_inverse_dop_text_embedding_path(peer, recalculate=recalculate)
+            for peer in peer_tokens
+        }
+
+    def get_inverse_dop_dropout_caption(self: 'FileItemDTO', peer_token: str) -> str:
+        from toolkit.inverse_dop import build_peer_caption
+        dropout_caption = self.get_dropout_caption()
+        effective_token = getattr(self, 'concept_token', None) or self.trigger_word
+        return build_peer_caption(dropout_caption, effective_token, peer_token)
+
+    def get_inverse_dop_blank_text_embedding_path(self: 'FileItemDTO', peer_token: str, recalculate=False) -> str:
+        if peer_token in self._inverse_dop_blank_text_embedding_paths and not recalculate:
+            return self._inverse_dop_blank_text_embedding_paths[peer_token]
+        path = self._build_text_embedding_path(
+            caption_override=self.get_inverse_dop_dropout_caption(peer_token),
+            text_only=True,
+        )
+        self._inverse_dop_blank_text_embedding_paths[peer_token] = path
+        return path
+
     def get_dopsd_text_embedding_path(self: 'FileItemDTO', recalculate=False):
         if self._dopsd_text_embedding_path is not None and not recalculate:
             return self._dopsd_text_embedding_path
@@ -2501,9 +2567,10 @@ class TextEmbeddingFileItemDTOMixin:
     def get_dopsd_dropout_caption(self: 'FileItemDTO'):
         # dropout caption with the trigger word swapped for the self-reference token
         dropout_caption = self.get_dropout_caption()
-        if self.trigger_word is not None:
+        effective_token = getattr(self, 'concept_token', None) or self.trigger_word
+        if effective_token is not None:
             return dropout_caption.replace(
-                self.trigger_word, self.get_dopsd_ref_token()
+                effective_token, self.get_dopsd_ref_token()
             )
         return f"{self.get_dopsd_ref_token()} {dropout_caption}".strip()
 
@@ -2538,6 +2605,8 @@ class TextEmbeddingFileItemDTOMixin:
             self.dop_prompt_embeds = None
         if self.dopsd_prompt_embeds is not None:
             self.dopsd_prompt_embeds = None
+        if self.inverse_dop_prompt_embeds_by_peer:
+            self.inverse_dop_prompt_embeds_by_peer = {}
 
     def load_prompt_embedding(self, device=None):
         if not self.is_text_embedding_cached:
@@ -2555,7 +2624,11 @@ class TextEmbeddingFileItemDTOMixin:
             # load it from disk
             self.prompt_embeds = PromptEmbeds.load(te_path)
             self._loaded_text_embedding_path = te_path
-        if self.dataset_config.diff_output_preservation and self.dop_prompt_embeds is None:
+        need_dop = self.dataset_config.diff_output_preservation or (
+            getattr(self.dataset_config, 'inverse_dop', False)
+            and bool(getattr(self.dataset_config, 'diff_output_preservation_class', ''))
+        )
+        if need_dop and self.dop_prompt_embeds is None:
             if self._caption_was_dropped:
                 # match live encoding, which builds the DOP caption from the
                 # dropped caption (trigger word replaced with the class)
@@ -2565,8 +2638,24 @@ class TextEmbeddingFileItemDTOMixin:
             if dop_path == self._loaded_text_embedding_path:
                 # no trigger word in caption, same embedding
                 self.dop_prompt_embeds = self.prompt_embeds
-            else:
+            elif os.path.exists(dop_path):
                 self.dop_prompt_embeds = PromptEmbeds.load(dop_path)
+        peer_tokens = list(getattr(self.dataset_config, 'inverse_dop_peer_tokens', None) or [])
+        if getattr(self.dataset_config, 'inverse_dop', False) and peer_tokens:
+            self._active_inverse_dop_embed_paths = {}
+            for peer in peer_tokens:
+                if self._caption_was_dropped:
+                    peer_path = self.get_inverse_dop_blank_text_embedding_path(peer)
+                else:
+                    peer_path = self.get_inverse_dop_text_embedding_path(peer)
+                self._active_inverse_dop_embed_paths[peer] = peer_path
+            if len(peer_tokens) == 1 and not self.inverse_dop_prompt_embeds_by_peer:
+                only_peer = peer_tokens[0]
+                only_path = self._active_inverse_dop_embed_paths[only_peer]
+                if only_path == self._loaded_text_embedding_path:
+                    self.inverse_dop_prompt_embeds_by_peer[only_peer] = self.prompt_embeds
+                elif os.path.exists(only_path):
+                    self.inverse_dop_prompt_embeds_by_peer[only_peer] = PromptEmbeds.load(only_path)
         if getattr(self, 'dopsd_self_ref', False) and self.dopsd_prompt_embeds is None:
             if self._caption_was_dropped:
                 dopsd_path = self.get_dopsd_blank_text_embedding_path()
@@ -2628,26 +2717,53 @@ class TextEmbeddingCachingMixin:
                 text_embedding_path = file_item.get_text_embedding_path(recalculate=True)
                 # (path, caption) pairs to encode for this item
                 encode_targets = [(text_embedding_path, file_item.caption)]
+                seen_target_paths = {text_embedding_path}
                 item_config = file_item.dataset_config
-                if item_config.diff_output_preservation:
+                need_dop = item_config.diff_output_preservation or (
+                    getattr(item_config, 'inverse_dop', False)
+                    and bool(getattr(item_config, 'diff_output_preservation_class', ''))
+                )
+                if need_dop:
                     dop_path = file_item.get_dop_text_embedding_path(recalculate=True)
-                    if dop_path != text_embedding_path:
-                        # trigger word was in the caption, cache the DOP version too
+                    if dop_path not in seen_target_paths:
+                        # trigger/concept token was in the caption, cache the DOP version too
                         encode_targets.append((dop_path, file_item.caption_dop))
+                        seen_target_paths.add(dop_path)
+                peer_tokens = list(getattr(item_config, 'inverse_dop_peer_tokens', None) or [])
+                if getattr(item_config, 'inverse_dop', False) and peer_tokens:
+                    peer_paths = file_item.get_inverse_dop_text_embedding_paths(recalculate=True)
+                    for peer_token, peer_path in peer_paths.items():
+                        if peer_path not in seen_target_paths:
+                            peer_caption = file_item.caption_inverse_dop.get(peer_token, '')
+                            encode_targets.append((peer_path, peer_caption))
+                            seen_target_paths.add(peer_path)
                 # dropout embeds are encoded as plain text (no control images)
                 dropout_target_paths = set()
                 if item_config.caption_dropout_rate > 0:
                     blank_path = file_item.get_blank_text_embedding_path(recalculate=True)
-                    if blank_path != text_embedding_path:
+                    if blank_path not in seen_target_paths:
                         # cache the dropout caption embedding (blank, or trigger word only)
                         encode_targets.append((blank_path, file_item.get_dropout_caption()))
+                        seen_target_paths.add(blank_path)
                         dropout_target_paths.add(blank_path)
-                    if item_config.diff_output_preservation:
+                    if need_dop:
                         # cache the DOP version of the dropout caption (class only)
                         dop_blank_path = file_item.get_dop_blank_text_embedding_path(recalculate=True)
-                        if dop_blank_path not in [t[0] for t in encode_targets] + [text_embedding_path]:
+                        if dop_blank_path not in seen_target_paths:
                             encode_targets.append((dop_blank_path, file_item.get_dop_dropout_caption()))
+                            seen_target_paths.add(dop_blank_path)
                             dropout_target_paths.add(dop_blank_path)
+                    if getattr(item_config, 'inverse_dop', False) and peer_tokens:
+                        for peer_token in peer_tokens:
+                            peer_blank_path = file_item.get_inverse_dop_blank_text_embedding_path(
+                                peer_token, recalculate=True
+                            )
+                            if peer_blank_path not in seen_target_paths:
+                                encode_targets.append(
+                                    (peer_blank_path, file_item.get_inverse_dop_dropout_caption(peer_token))
+                                )
+                                seen_target_paths.add(peer_blank_path)
+                                dropout_target_paths.add(peer_blank_path)
                 # only process if not saved to disk
                 encode_targets = [t for t in encode_targets if not os.path.exists(t[0])]
                 if len(encode_targets) > 0:

@@ -64,6 +64,7 @@ from tqdm import tqdm
 from toolkit.config_modules import SaveConfig, LoggingConfig, SampleConfig, NetworkConfig, TrainConfig, ModelConfig, \
     GenerateImageConfig, EmbeddingConfig, DatasetConfig, preprocess_dataset_raw_config, AdapterConfig, GuidanceConfig, validate_configs, \
     DecoratorConfig
+from toolkit.inverse_dop import InverseDOPState, resolve_dataset_peer_tokens
 from toolkit.logging_aitk import create_logger
 from diffusers import FluxTransformer2DModel
 from toolkit.accelerator import get_accelerator, unwrap_model
@@ -154,12 +155,21 @@ class BaseSDTrainProcess(BaseTrainProcess):
             for raw_dataset in raw_datasets:
                 raw_dataset['cache_text_embeddings'] = True
 
-        # pass diff output preservation to the datasets so the data loader can build
-        # and cache the DOP caption (dataset trigger word replaced with the class)
-        if self.train_config.diff_output_preservation and raw_datasets is not None:
+        # pass diff output preservation and class anchors to non-reg datasets
+        # without clobbering per-dataset overrides
+        if raw_datasets is not None and (
+            self.train_config.diff_output_preservation or self.train_config.inverse_dop
+        ):
             for raw_dataset in raw_datasets:
-                raw_dataset['diff_output_preservation'] = True
-                raw_dataset['diff_output_preservation_class'] = self.train_config.diff_output_preservation_class
+                if raw_dataset.get('is_reg', False):
+                    continue
+                if self.train_config.diff_output_preservation:
+                    raw_dataset['diff_output_preservation'] = True
+                if (
+                    not (raw_dataset.get('diff_output_preservation_class') or '').strip()
+                    and (self.train_config.diff_output_preservation_class or '').strip()
+                ):
+                    raw_dataset['diff_output_preservation_class'] = self.train_config.diff_output_preservation_class
         
         if raw_datasets is not None and len(raw_datasets) > 0:
             for raw_dataset in raw_datasets:
@@ -194,6 +204,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         self.datasets = []
                     self.datasets.append(dataset)
                 self.dataset_configs.append(dataset)
+
+        self.inverse_dop_peer_info = resolve_dataset_peer_tokens(
+            self.dataset_configs,
+            self.train_config,
+            global_trigger_word=self.trigger_word,
+        )
         
         self.is_caching_text_embeddings = any(
             dataset.cache_text_embeddings for dataset in self.dataset_configs
@@ -293,6 +309,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self._pending_rotation_state = None
         self._rotation_ui_dirty = False
         self._pending_rotation_loss_records: List[dict] = []
+        self.inverse_dop_state: Optional[InverseDOPState] = (
+            InverseDOPState() if self.train_config.inverse_dop else None
+        )
+        self._pending_inverse_dop_state = None
 
     def post_process_generate_image_config_list(self, generate_image_config_list: List[GenerateImageConfig]):
         # override in subclass
@@ -436,7 +456,25 @@ class BaseSDTrainProcess(BaseTrainProcess):
         })
         if getattr(self, 'dataset_rotation_controller', None) is not None:
             info['dataset_rotation'] = self.dataset_rotation_controller.state_dict()
+        if getattr(self, 'inverse_dop_state', None) is not None:
+            info['inverse_dop'] = self.inverse_dop_state.state_dict()
         return info
+
+    def _get_inverse_dop_trainable_params(self) -> List[torch.nn.Parameter]:
+        out: List[torch.nn.Parameter] = []
+        params_src = getattr(self, 'params', None)
+        if params_src:
+            for entry in params_src:
+                if isinstance(entry, dict):
+                    out.extend([
+                        p for p in (entry.get('params') or [])
+                        if isinstance(p, torch.nn.Parameter)
+                    ])
+                elif isinstance(entry, torch.nn.Parameter):
+                    out.append(entry)
+        elif getattr(self, 'network', None) is not None:
+            out.extend([p for p in self.network.parameters() if p.requires_grad])
+        return out
 
     def rotate_dataset(self, target=None, reason: str = "manual") -> List[dict]:
         controller = getattr(self, 'dataset_rotation_controller', None)
@@ -996,6 +1034,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     self.dataset_rotation_controller.load_state_dict(self._pending_rotation_state)
                     self._pending_rotation_state = None
                     self._rotation_ui_dirty = True
+            if 'inverse_dop' in training_info and training_info['inverse_dop'] is not None:
+                self._pending_inverse_dop_state = training_info['inverse_dop']
+                if getattr(self, 'inverse_dop_state', None) is not None:
+                    self.inverse_dop_state.load_state_dict(self._pending_inverse_dop_state)
+                    self._pending_inverse_dop_state = None
 
     def load_weights(self, path):
         if self.network is not None:
@@ -1146,6 +1189,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             with self.timer('prepare_prompt'):
                 prompts = batch.get_caption_list()
                 is_reg_list = batch.get_is_reg_list()
+                file_items_aligned = list(batch.file_items)
 
                 is_any_reg = any([is_reg for is_reg in is_reg_list])
 
@@ -1157,13 +1201,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     # double batch and add short captions to the end
                     prompts = prompts + batch.get_caption_short_list()
                     is_reg_list = is_reg_list + is_reg_list
+                    file_items_aligned = file_items_aligned + file_items_aligned
                 if self.model_config.refiner_name_or_path is not None and self.train_config.train_unet:
                     prompts = prompts + prompts
                     is_reg_list = is_reg_list + is_reg_list
+                    file_items_aligned = file_items_aligned + file_items_aligned
 
                 conditioned_prompts = []
 
-                for prompt, is_reg in zip(prompts, is_reg_list):
+                for prompt, is_reg, fi in zip(prompts, is_reg_list, file_items_aligned):
 
                     # make sure the embedding is in the prompts
                     if self.embedding is not None:
@@ -1181,10 +1227,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         )
 
                     # make sure trigger is in the prompts if not a regularization run
-                    if self.trigger_word is not None:
+                    item_trigger = fi.trigger_word if fi.trigger_word is not None else self.trigger_word
+                    if item_trigger is not None:
                         prompt = self.sd.inject_trigger_into_prompt(
                             prompt,
-                            trigger=self.trigger_word,
+                            trigger=item_trigger,
                             add_if_not_present=not is_reg,
                         )
 
@@ -2789,14 +2836,31 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.num_consecutive_oom = 0
                 if is_reg_step:
                     self._pending_rotation_loss_records = []
-                elif self.dataset_rotation_controller is not None:
-                    self.dataset_rotation_controller.record_step(
-                        batch_list,
-                        step=self.step_num,
-                        loss_records=self._pending_rotation_loss_records,
-                    )
-                    self._pending_rotation_loss_records = []
-                    self.additional_logs.update(self.dataset_rotation_controller.get_log_metrics())
+                else:
+                    if self.dataset_rotation_controller is not None:
+                        self.dataset_rotation_controller.record_step(
+                            batch_list,
+                            step=self.step_num,
+                            loss_records=self._pending_rotation_loss_records,
+                        )
+                        self._pending_rotation_loss_records = []
+                        self.additional_logs.update(self.dataset_rotation_controller.get_log_metrics())
+                    else:
+                        self._pending_rotation_loss_records = []
+                    if not self.is_grad_accumulation_step and getattr(self, 'inverse_dop_state', None) is not None:
+                        self.inverse_dop_state.record_concept_step(batch_list)
+                        if self.train_config.inverse_dop_teacher_source == 'periodic_snapshot':
+                            completed_step = self.step_num + 1
+                            if (
+                                completed_step % self.train_config.inverse_dop_snapshot_every == 0
+                                or (
+                                    not self.inverse_dop_state.snapshot.has_snapshot
+                                    and completed_step >= max(1, self.train_config.inverse_dop_start_step)
+                                )
+                            ):
+                                snap_params = self._get_inverse_dop_trainable_params()
+                                if snap_params:
+                                    self.inverse_dop_state.snapshot.update(snap_params, step=completed_step)
             if self.torch_profiler is not None:
                 torch.cuda.synchronize()  # Make sure all CUDA ops are done
                 self.torch_profiler.stop()

@@ -148,8 +148,8 @@ class PromptEmbeds:
         :return: An instance of PromptEmbeds.
         """
         # first check if it is advanced prompt embed file
-        f = safe_open(path, framework='pt')
-        metadata = f.metadata()
+        with safe_open(path, framework='pt') as f:
+            metadata = f.metadata()
         if metadata is not None and metadata.get("class_name", "") == "AdvancedPromptEmbeds":
             return AdvancedPromptEmbeds.load(path=path)
         if metadata is not None and metadata.get("class_name", "") == "AnimaPromptEmbeds":

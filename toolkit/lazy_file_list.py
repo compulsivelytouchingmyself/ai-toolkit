@@ -221,12 +221,20 @@ class LazyFileList:
         item.load_caption()
         cfg = item.dataset_config
         item.get_text_embedding_path()
-        if cfg.diff_output_preservation:
+        need_dop = cfg.diff_output_preservation or (
+            getattr(cfg, 'inverse_dop', False) and bool(getattr(cfg, 'diff_output_preservation_class', ''))
+        )
+        if need_dop:
             item.get_dop_text_embedding_path()
         if cfg.caption_dropout_rate > 0:
             item.get_blank_text_embedding_path()
-            if cfg.diff_output_preservation:
+            if need_dop:
                 item.get_dop_blank_text_embedding_path()
+        if getattr(cfg, 'inverse_dop', False) and getattr(cfg, 'inverse_dop_peer_tokens', None):
+            item.get_inverse_dop_text_embedding_paths()
+            if cfg.caption_dropout_rate > 0:
+                for peer_token in cfg.inverse_dop_peer_tokens:
+                    item.get_inverse_dop_blank_text_embedding_path(peer_token)
         if getattr(item, 'dopsd_self_ref', False):
             item.get_dopsd_text_embedding_path()
             if cfg.caption_dropout_rate > 0:
