@@ -55,5 +55,14 @@
   "optionalDependencies": {
     "macstats": "^4.2.0"
   },
+  "allowScripts": {
+    "@prisma/client": true,
+    "@prisma/engines": true,
+    "fsevents": true,
+    "macstats": true,
+    "prisma": true,
+    "sharp": true,
+    "sqlite3": true
+  },
   "prettier": "prettier-basic"
 }

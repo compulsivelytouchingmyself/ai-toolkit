@@ -76,6 +76,29 @@ def detect_rocm():
     return {"gpus": gpus}
 
 
+def detect_wsl(os_release=None, proc_version=None, env_map=None):
+    """Returns 1 for WSL1, 2 for WSL2, or None when not running under WSL."""
+    if not IS_LINUX and os_release is None and proc_version is None and env_map is None:
+        return None
+    rel = os_release if os_release is not None else platform.release()
+    if proc_version is not None:
+        ver = proc_version
+    else:
+        ver = ""
+        try:
+            with open("/proc/version", "r", encoding="utf-8", errors="replace") as f:
+                ver = f.read()
+        except OSError:
+            pass
+    env = env_map if env_map is not None else os.environ
+    low = ("%s %s" % (rel, ver)).lower()
+    if "microsoft" not in low and "wsl" not in low and not env.get("WSL_DISTRO_NAME"):
+        return None
+    if "wsl2" in low or "microsoft-standard" in low or env.get("WSL_INTEROP"):
+        return 2
+    return 1
+
+
 def detect():
     """Full platform detection. Returns a plain dict (json-serializable)."""
     system = platform.system()  # Linux / Darwin / Windows
@@ -91,6 +114,7 @@ def detect():
         ),
         "arch": arch,
         "python": platform.python_version(),
+        "wsl": detect_wsl(),
         "nvidia": None,
         "rocm": None,
         "backend": "cpu",

@@ -37,6 +37,10 @@ def run_doctor():
                 arch_detail += " (Windows-on-ARM: x64 stack via emulation)"
         except RuntimeError:
             pass
+    if d.get("wsl") == 1:
+        arch_detail += " (WSL1 — unsupported for pinned Node 24 and CUDA; upgrade to WSL2)"
+    elif d.get("wsl") == 2:
+        arch_detail += " (WSL2)"
     _check("os / arch", True, arch_detail)
     git = gitwin.find_git()
     _check(
@@ -129,11 +133,31 @@ def run_doctor():
     elif node_exe:
         _check("node", True, "%s (v%s)" % (node_exe, node_major))
     else:
+        _check("node", False, nodejs.describe_node_issue(d))
+
+    ui_probe = nodejs.probe_ui_deps(env=nodejs.npm_env())
+    checks = ui_probe.get("checks") or {}
+    if checks:
+        for key, label in (
+            ("sqlite3", "ui sqlite3"),
+            ("prisma_engines", "ui prisma engines"),
+            ("prisma_client", "ui prisma client"),
+            ("sharp", "ui sharp"),
+        ):
+            entry = checks.get(key)
+            if entry is not None:
+                _check(label, bool(entry.get("ok")), entry.get("detail") or "")
+        if not ui_probe["ok"] and has_venv and env.load_state().get(nodejs.UI_STATE_KEY):
+            _check(
+                "ui deps state",
+                False,
+                "cached hash matches manifests, but native probe failed — run `python3 -m manager sync --force`",
+            )
+    else:
         _check(
-            "node",
+            "ui deps",
             False,
-            "none >= %d found (manager sync installs a local copy)"
-            % nodejs.MIN_NODE_MAJOR,
+            ui_probe.get("error") or "not installed (manager sync installs them)",
         )
 
     if os.path.isfile(ffmpeg.ffmpeg_exe()):

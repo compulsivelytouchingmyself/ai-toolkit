@@ -22,14 +22,14 @@ BROWSER_POLL_SECONDS = 300
 
 
 def build_env():
-    """Scrubbed env with local node, ffmpeg, and the venv on PATH.
+    """Scrubbed env with working local node, ffmpeg, and the venv on PATH.
 
     Everything the UI worker spawns (training jobs) inherits this, so the
     local ffmpeg/node are visible to the whole process tree.
     """
     env = clean_env()
     path_dirs = []
-    if os.path.isdir(nodejs.node_bin_dir()):
+    if nodejs.has_working_local_node() and os.path.isdir(nodejs.node_bin_dir()):
         path_dirs.append(nodejs.node_bin_dir())
     ff_paths, ff_libs = ffmpeg.env_additions()
     path_dirs += ff_paths
@@ -72,24 +72,28 @@ def launch_ui(open_browser=True):
     if not os.path.isfile(venv_python()):
         die("No Python environment found. Run: python3 -m manager install")
 
+    node_exe, _ = nodejs.have_usable_node()
+    if not node_exe:
+        die("%s. Run `python3 -m manager sync`." % nodejs.describe_node_issue())
+
     env = build_env()
     npm = nodejs.find_npm(env)
     if not npm:
         die(
-            "Node.js was not found. Run `python3 -m manager sync` to install a "
-            "local copy, or install Node.js >= %d from https://nodejs.org."
-            % nodejs.MIN_NODE_MAJOR
-        )
-    _, major = nodejs.have_usable_node()
-    if major is not None and major < nodejs.MIN_NODE_MAJOR:
-        die(
-            "Node.js v%d found, but >= %d is required. Run `python3 -m manager sync`."
-            % (major, nodejs.MIN_NODE_MAJOR)
+            "npm was not found. Run `python3 -m manager sync` to install a "
+            "local Node.js v%d–v%d copy."
+            % (nodejs.MIN_NODE_MAJOR, nodejs.MAX_NODE_MAJOR)
         )
 
     # deps are installed here rather than by the npm script so the lockfile is
     # never rewritten (see nodejs.ensure_ui_deps); a no-op once they're in sync
     nodejs.ensure_ui_deps(env=env)
+    probe = nodejs.probe_ui_deps(env=env)
+    if not probe["ok"]:
+        die(
+            "UI dependencies failed verification (%s). Run `python3 -m manager sync --force`."
+            % (probe.get("error") or ", ".join(probe.get("failed") or ["unknown"]))
+        )
 
     info("Starting AI Toolkit UI (%s) ..." % UI_URL)
     stop_event = threading.Event()
