@@ -760,11 +760,29 @@ class InverseDOPTests(unittest.TestCase):
             self.assertNotEqual(te_path, dop_path)
             self.assertNotEqual(te_path, peer_path)
 
+            def _assert_owned_and_unmapped(tensors, file_path: str):
+                for t in tensors:
+                    self.assertTrue(
+                        t.untyped_storage().resizable(),
+                        msg=f"Tensor loaded from {file_path} is still backed by read-only safetensors mmap storage",
+                    )
+                if os.path.exists("/proc/self/maps"):
+                    norm_path = os.path.realpath(file_path)
+                    base_name = os.path.basename(file_path)
+                    with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as f:
+                        proc_maps = f.read()
+                    self.assertNotIn(norm_path, proc_maps)
+                    self.assertNotIn(base_name, proc_maps)
+
             # Verify frozen_dtype_keys survive safetensors save/load and dtype conversion
             loaded = PromptEmbeds.load(peer_path)
             self.assertIsInstance(loaded, AdvancedPromptEmbeds)
             self.assertIn("attention_mask", loaded.frozen_dtype_keys)
             self.assertIn("image_slot_mask", loaded.frozen_dtype_keys)
+            _assert_owned_and_unmapped(
+                list(loaded.text_embeds) + list(loaded.attention_mask) + list(loaded.image_slot_mask),
+                peer_path,
+            )
             casted = loaded.to(torch.device("cpu"), dtype=torch.bfloat16)
             self.assertEqual(casted.text_embeds[0].dtype, torch.bfloat16)
             self.assertEqual(casted.attention_mask[0].dtype, torch.int64)
@@ -792,13 +810,44 @@ class InverseDOPTests(unittest.TestCase):
             # Missing peer returns None cleanly so caller can fall back to static/live encoding
             self.assertIsNone(batch.get_inverse_dop_prompt_embeds(["unseen_peer", "unseen_peer"]))
 
-            # Now test immediate delete after PromptEmbeds.load on duplicate copy
+            # Immediate delete while loaded AdvancedPromptEmbeds stays alive and readable
             copy_path = os.path.join(tmpdir, "temp_peer.safetensors")
             loaded.save(copy_path)
             reloaded = PromptEmbeds.load(copy_path)
             self.assertIsNotNone(reloaded)
+            _assert_owned_and_unmapped(
+                list(reloaded.text_embeds) + list(reloaded.attention_mask) + list(reloaded.image_slot_mask),
+                copy_path,
+            )
             os.remove(copy_path)
             self.assertFalse(os.path.exists(copy_path))
+            # Tensors remain readable with expected values after backing file deletion
+            self.assertTrue(torch.equal(reloaded.text_embeds[0], loaded.text_embeds[0]))
+            self.assertEqual(int(reloaded.attention_mask[0].sum().item()), 3)
+
+            # Same owned-storage and live-object immediate rename+delete regression for standard PromptEmbeds
+            std_path = os.path.join(tmpdir, "temp_std_prompt.safetensors")
+            std_pe = PromptEmbeds(
+                (
+                    torch.randn((1, 4, 8), dtype=torch.float32),
+                    torch.randn((1, 8), dtype=torch.float32),
+                ),
+                attention_mask=torch.tensor([[1, 1, 1, 0]], dtype=torch.int64),
+            )
+            std_pe.save(std_path)
+            std_reloaded = PromptEmbeds.load(std_path)
+            _assert_owned_and_unmapped(
+                [std_reloaded.text_embeds, std_reloaded.pooled_embeds, std_reloaded.attention_mask],
+                std_path,
+            )
+            std_tmp = f"{std_path}.renamed"
+            os.replace(std_path, std_tmp)
+            os.remove(std_tmp)
+            self.assertFalse(os.path.exists(std_tmp))
+            self.assertTrue(torch.allclose(std_reloaded.text_embeds, std_pe.text_embeds))
+            self.assertTrue(torch.allclose(std_reloaded.pooled_embeds, std_pe.pooled_embeds))
+            self.assertTrue(torch.equal(std_reloaded.attention_mask, std_pe.attention_mask))
+
             batch.cleanup()
 
     def test_07_end_to_end_sd_trainer_accumulation_reuse_gating_and_isolation(self):

@@ -147,33 +147,42 @@ class PromptEmbeds:
         :param path: The path to load the prompt embeds from.
         :return: An instance of PromptEmbeds.
         """
-        # first check if it is advanced prompt embed file
-        with safe_open(path, framework='pt') as f:
+        # Read metadata and clone standard tensors inside one safe_open block so no
+        # safetensors mmap handle remains open once load() returns.
+        with safe_open(path, framework='pt', device='cpu') as f:
             metadata = f.metadata()
-        if metadata is not None and metadata.get("class_name", "") == "AdvancedPromptEmbeds":
+            class_name = metadata.get("class_name", "") if metadata is not None else ""
+            if class_name not in ("AdvancedPromptEmbeds", "AnimaPromptEmbeds"):
+                state_dict = {key: f.get_tensor(key).clone() for key in sorted(f.keys())}
+            else:
+                state_dict = None
+        if class_name == "AdvancedPromptEmbeds":
             return AdvancedPromptEmbeds.load(path=path)
-        if metadata is not None and metadata.get("class_name", "") == "AnimaPromptEmbeds":
+        if class_name == "AnimaPromptEmbeds":
             from extensions_built_in.diffusion_models.anima import AnimaPromptEmbeds
 
             return AnimaPromptEmbeds.load(path=path)
-        
-        state_dict = load_file(path, device='cpu')
+
         text_embeds = []
         pooled_embeds = None
         attention_mask = []
         is_list = False
-        for key in sorted(state_dict.keys()):
-            if key.startswith("text_embed_"):
-                is_list = True
-                text_embeds.append(state_dict[key])
-            elif key == "text_embed":
-                text_embeds.append(state_dict[key])
-            elif key == "pooled_embed":
-                pooled_embeds = state_dict[key]
-            elif key.startswith("attention_mask_"):
-                attention_mask.append(state_dict[key])
-            elif key == "attention_mask":
-                attention_mask.append(state_dict[key])
+        try:
+            for key in sorted(state_dict.keys()):
+                if key.startswith("text_embed_"):
+                    is_list = True
+                    text_embeds.append(state_dict[key])
+                elif key == "text_embed":
+                    text_embeds.append(state_dict[key])
+                elif key == "pooled_embed":
+                    pooled_embeds = state_dict[key]
+                elif key.startswith("attention_mask_"):
+                    attention_mask.append(state_dict[key])
+                elif key == "attention_mask":
+                    attention_mask.append(state_dict[key])
+        finally:
+            state_dict.clear()
+            del state_dict
         pe = cls(None)
         pe.text_embeds = text_embeds
         if len(text_embeds) == 1 and not is_list:

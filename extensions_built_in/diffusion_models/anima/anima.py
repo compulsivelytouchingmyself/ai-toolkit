@@ -125,12 +125,16 @@ class AnimaPromptEmbeds(PromptEmbeds):
     @classmethod
     def load(cls, path: str):
         state_dict = load_file(path, device="cpu")
-        return cls(
-            qwen_prompt_embeds=state_dict["qwen_prompt_embeds"],
-            qwen_attention_mask=state_dict["qwen_attention_mask"],
-            t5_input_ids=state_dict["t5_input_ids"],
-            t5_attention_mask=state_dict["t5_attention_mask"],
-        )
+        try:
+            return cls(
+                qwen_prompt_embeds=state_dict["qwen_prompt_embeds"].clone(),
+                qwen_attention_mask=state_dict["qwen_attention_mask"].clone(),
+                t5_input_ids=state_dict["t5_input_ids"].clone(),
+                t5_attention_mask=state_dict["t5_attention_mask"].clone(),
+            )
+        finally:
+            state_dict.clear()
+            del state_dict
 
     @staticmethod
     def _pad_2d(tensor: torch.Tensor, max_len: int, padding_side: str, value: int = 0):

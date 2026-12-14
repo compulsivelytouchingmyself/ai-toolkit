@@ -152,17 +152,15 @@ class AdvancedPromptEmbeds:
     @classmethod
     def load(cls, path=None):
         if path is not None:
-            loaded = load_file(path)
-            with safe_open(path, framework="pt") as f:
+            with safe_open(path, framework="pt", device="cpu") as f:
                 metadata = f.metadata()
+                data = {key: f.get_tensor(key).clone() for key in f.keys()}
         else:
             raise ValueError("Must provide a path")
 
-        data = {}
-        for key in loaded.keys():
-            data[key] = loaded[key]
-
         pe = cls(**data)
+        data.clear()
+        del data
         frozen = []
         if metadata is not None and metadata.get("frozen_dtype_keys"):
             frozen = metadata["frozen_dtype_keys"].split(",")
