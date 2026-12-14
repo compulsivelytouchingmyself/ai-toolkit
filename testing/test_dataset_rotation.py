@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -555,25 +556,25 @@ class TestDatasetRotation(unittest.TestCase):
             controller = dl.rotation_controller
 
             db_path = os.path.join(tmpdir, "aitk.db")
-            with sqlite3.connect(db_path) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE Job (
-                        id TEXT PRIMARY KEY,
-                        stop INTEGER DEFAULT 0,
-                        return_to_queue INTEGER DEFAULT 0,
-                        save_now INTEGER DEFAULT 0,
-                        sample_now INTEGER DEFAULT 0,
-                        rotate_dataset_now TEXT DEFAULT '',
-                        rotation_state TEXT DEFAULT ''
+            with closing(sqlite3.connect(db_path)) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE Job (
+                            id TEXT PRIMARY KEY,
+                            stop INTEGER DEFAULT 0,
+                            return_to_queue INTEGER DEFAULT 0,
+                            save_now INTEGER DEFAULT 0,
+                            sample_now INTEGER DEFAULT 0,
+                            rotate_dataset_now TEXT DEFAULT '',
+                            rotation_state TEXT DEFAULT ''
+                        )
+                        """
                     )
-                    """
-                )
-                conn.execute(
-                    "INSERT INTO Job (id, rotate_dataset_now) VALUES (?, ?)",
-                    ("job-1", "tony"),
-                )
-                conn.commit()
+                    conn.execute(
+                        "INSERT INTO Job (id, rotate_dataset_now) VALUES (?, ?)",
+                        ("job-1", "tony"),
+                    )
 
             trainer = DiffusionTrainer.__new__(DiffusionTrainer)
             trainer.sqlite_db_path = db_path
@@ -590,6 +591,20 @@ class TestDatasetRotation(unittest.TestCase):
             trainer._job_columns_cache = None
 
             try:
+                # Verify _db_connect() deterministically closes on normal exit and exception exit
+                with trainer._db_connect() as probe_conn:
+                    probe_conn.execute("SELECT 1").fetchone()
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    probe_conn.execute("SELECT 1")
+
+                probe_exc_conn = None
+                with self.assertRaises(RuntimeError):
+                    with trainer._db_connect() as probe_exc_conn:
+                        probe_exc_conn.execute("SELECT 1").fetchone()
+                        raise RuntimeError("boom")
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    probe_exc_conn.execute("SELECT 1")
+
                 # Deferred while accumulating gradients
                 trainer.is_grad_accumulation_step = True
                 trainer.maybe_rotate_dataset()
@@ -601,7 +616,7 @@ class TestDatasetRotation(unittest.TestCase):
                 self.assertEqual(controller.states["tony"].active_shard, 1)
                 self.assertEqual(controller.states["jim"].active_shard, 0)
 
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn:
                     req, state_json = conn.execute(
                         "SELECT rotate_dataset_now, rotation_state FROM Job WHERE id = ?",
                         ("job-1",),
@@ -613,12 +628,17 @@ class TestDatasetRotation(unittest.TestCase):
             finally:
                 trainer.thread_pool.shutdown(wait=True)
 
+            # Confirm no SQLite handle leaked (critical on Windows where open handles block unlink/rename)
+            renamed_db = db_path + ".renamed"
+            os.replace(db_path, renamed_db)
+            os.remove(renamed_db)
+
             # Legacy DB without new columns must no-op without throwing
             legacy_db = os.path.join(tmpdir, "legacy.db")
-            with sqlite3.connect(legacy_db) as conn:
-                conn.execute("CREATE TABLE Job (id TEXT PRIMARY KEY, save_now INTEGER DEFAULT 0)")
-                conn.execute("INSERT INTO Job (id) VALUES (?)", ("job-legacy",))
-                conn.commit()
+            with closing(sqlite3.connect(legacy_db)) as conn:
+                with conn:
+                    conn.execute("CREATE TABLE Job (id TEXT PRIMARY KEY, save_now INTEGER DEFAULT 0)")
+                    conn.execute("INSERT INTO Job (id) VALUES (?)", ("job-legacy",))
 
             legacy_trainer = DiffusionTrainer.__new__(DiffusionTrainer)
             legacy_trainer.sqlite_db_path = legacy_db
@@ -637,6 +657,10 @@ class TestDatasetRotation(unittest.TestCase):
                 legacy_trainer.maybe_rotate_dataset()
             finally:
                 legacy_trainer.thread_pool.shutdown(wait=True)
+
+            renamed_legacy = legacy_db + ".renamed"
+            os.replace(legacy_db, renamed_legacy)
+            os.remove(renamed_legacy)
 
     def test_phase2_config_validation(self):
         train_cfg = TrainConfig(pool_datasets=False)
@@ -1197,23 +1221,23 @@ class TestDatasetRotation(unittest.TestCase):
             ctrl = DatasetRotationController({"tony": s_a, "jim": s_b})
 
             db_path = os.path.join(tmpdir, "aitk.db")
-            with sqlite3.connect(db_path) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE Job (
-                        id TEXT PRIMARY KEY,
-                        stop INTEGER DEFAULT 0,
-                        return_to_queue INTEGER DEFAULT 0,
-                        save_now INTEGER DEFAULT 0,
-                        sample_now INTEGER DEFAULT 0,
-                        step INTEGER DEFAULT 0,
-                        rotate_dataset_now TEXT DEFAULT '',
-                        rotation_state TEXT DEFAULT ''
+            with closing(sqlite3.connect(db_path)) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE Job (
+                            id TEXT PRIMARY KEY,
+                            stop INTEGER DEFAULT 0,
+                            return_to_queue INTEGER DEFAULT 0,
+                            save_now INTEGER DEFAULT 0,
+                            sample_now INTEGER DEFAULT 0,
+                            step INTEGER DEFAULT 0,
+                            rotate_dataset_now TEXT DEFAULT '',
+                            rotation_state TEXT DEFAULT ''
+                        )
+                        """
                     )
-                    """
-                )
-                conn.execute("INSERT INTO Job (id, rotate_dataset_now) VALUES (?, ?)", ("job-2", "tony"))
-                conn.commit()
+                    conn.execute("INSERT INTO Job (id, rotate_dataset_now) VALUES (?, ?)", ("job-2", "tony"))
 
             trainer = DiffusionTrainer.__new__(DiffusionTrainer)
             trainer.sqlite_db_path = db_path
@@ -1257,7 +1281,7 @@ class TestDatasetRotation(unittest.TestCase):
                 self.assertEqual(s_b.active_shard, 1)
                 self.assertEqual(s_b.switch_count, 1)
 
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn:
                     req, state_json = conn.execute(
                         "SELECT rotate_dataset_now, rotation_state FROM Job WHERE id = ?",
                         ("job-2",),
@@ -1269,6 +1293,11 @@ class TestDatasetRotation(unittest.TestCase):
                 self.assertEqual(parsed["jim"]["trigger_mode"], "fixed_interval")
             finally:
                 trainer.thread_pool.shutdown(wait=True)
+
+            # Confirm zero open handles remain to db_path without relying on GC
+            renamed_db = db_path + ".renamed"
+            os.replace(db_path, renamed_db)
+            os.remove(renamed_db)
 
 
 if __name__ == "__main__":

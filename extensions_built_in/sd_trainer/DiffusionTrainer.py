@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from contextlib import contextmanager
 import os
 import sqlite3
 import asyncio
@@ -90,33 +91,32 @@ class DiffusionTrainer(SDTrainer):
     def _run_async_operation(self, coro):
         """Helper method to run an async coroutine and track the task."""
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            # No event loop exists, create a new one
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+            loop = None
 
-        # Create a task and track it
-        if loop.is_running():
+        if loop is not None:
             task = asyncio.run_coroutine_threadsafe(coro, loop)
             self._async_tasks.append(asyncio.wrap_future(task))
         else:
-            task = loop.create_task(coro)
-            self._async_tasks.append(task)
-            loop.run_until_complete(task)
+            asyncio.run(coro)
 
     async def _execute_db_operation(self, operation_func):
         """Execute a database operation in a separate thread with retry on lock."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self.thread_pool, lambda: self._retry_db_operation(operation_func)
         )
 
+    @contextmanager
     def _db_connect(self):
         """Create a new connection for each operation to avoid locking."""
         conn = sqlite3.connect(self.sqlite_db_path, timeout=30.0)
         conn.isolation_level = None  # Enable autocommit mode
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def _retry_db_operation(self, operation_func, max_retries=3, base_delay=2.0):
         """Retry a database operation with exponential backoff on lock errors."""
