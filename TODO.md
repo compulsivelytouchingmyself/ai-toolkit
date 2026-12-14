@@ -143,12 +143,13 @@ Enable *"Tony IS Tony, IS a man, and IS NOT Jim"* across multiple concepts in on
 ## Phase 4: Job-Creation Web UI Controls (`ui/`)
 
 - [x] Update TypeScript types in `ui/src/types.ts` (`DatasetConfig`, `DatasetRotationConfig`, `TrainConfig`).
-- [ ] Update defaults in `ui/src/app/jobs/new/jobConfig.ts`.
-- [ ] Add UI controls in `ui/src/app/jobs/new/SimpleJob.tsx`:
-  - Per-dataset card: `Trigger Word`, `DOP Class Override`, `Shard Size` / `Num Shards`, and per-dataset `Rotation` settings (`manual` / `fixed_interval` / `plateau` / `slope` / etc.).
-  - Training panel: `Inverse DOP` controls (`inverse_dop`, `inverse_dop_auto_peers`, `inverse_dop_mode`, `inverse_dop_teacher_source`, `inverse_dop_multiplier`, `inverse_dop_margin`, `inverse_dop_preserve_negative`).
-- [ ] Add inline tooltip entries in `ui/src/docs.tsx`.
-- [ ] Run `npx --prefix ui tsc --noEmit` and `npm --prefix ui run build` to verify UI compilation.
+- [x] Update defaults in `ui/src/app/jobs/new/jobConfig.ts`.
+- [x] Add UI controls in `ui/src/app/jobs/new/SimpleJob.tsx`:
+  - Per-dataset card: `Trigger Word`, `DOP Class Override`, `Custom Peer Tokens`, `Shard Size` / `Num Shards`, and per-dataset `Rotation` settings (`manual` / `fixed_interval` / `plateau` / `slope` / `relative_drop` / `absolute_threshold` / dynamic rebalancing).
+  - Dedicated `Inverse DOP (Multi-Concept)` panel: `inverse_dop`, `inverse_dop_auto_peers`, `inverse_dop_mode`, `inverse_dop_teacher_source`, `inverse_dop_multiplier`, `inverse_dop_margin`, gating controls, `inverse_dop_preserve_negative`, live resolved concept & peer preview, and validation warnings with quick fixes.
+- [x] Add live `Dataset Rotation` telemetry panel with manual `Rotate` / `Rotate All` controls in `ui/src/components/JobOverview.tsx`.
+- [x] Add inline tooltip entries in `ui/src/docs.tsx`.
+- [x] Run `npx tsc --noEmit`, `npx tsc -p tsconfig.worker.json --noEmit`, and `npm run build` inside `ui/` to verify UI compilation.
 
 ---
 

@@ -1,5 +1,5 @@
 'use client';
-import { useMemo } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import {
   ModelArch,
   quantizationOptions,
@@ -9,7 +9,12 @@ import {
   getPromptBoxFormat,
 } from './options';
 import { useModelArchs } from '@/extensions/modelArchs';
-import { defaultCompileOptions, defaultDatasetConfig } from './jobConfig';
+import {
+  defaultCompileOptions,
+  defaultDatasetConfig,
+  defaultDatasetRotationConfig,
+  defaultInverseDOPFields,
+} from './jobConfig';
 import { GroupedSelectOption, JobConfig, SelectOption } from '@/types';
 import { objectCopy, tagsToObj, objToTags } from '@/utils/basic';
 import {
@@ -23,8 +28,9 @@ import {
   CreatableSelectInput,
 } from '@/components/formInputs';
 import Card from '@/components/Card';
-import { X, Copy, Wand2, SquareDashed, Info } from 'lucide-react';
+import { X, Copy, Wand2, SquareDashed, Info, AlertTriangle } from 'lucide-react';
 import { openDoc } from '@/components/DocModal';
+import { getDoc } from '@/docs';
 import { openUpsamplePromptsModal, toAspectRatio } from '@/components/UpsamplePromptsModal';
 import { openPromptBoxEditor } from '@/components/PromptBoxEditorModal';
 import AddSingleImageModal, { openAddImageModal } from '@/components/AddSingleImageModal';
@@ -33,6 +39,59 @@ import { FlipHorizontal2, FlipVertical2 } from 'lucide-react';
 import { handleModelArchChange } from './utils';
 import { IoFlaskSharp } from 'react-icons/io5';
 import { isMac } from '@/helpers/basic';
+
+type TokenListInputProps = {
+  label?: string;
+  value?: string[] | null;
+  onChange: (tokens: string[] | undefined) => void;
+  placeholder?: string;
+  docKey?: string | null;
+  className?: string;
+  disabled?: boolean;
+};
+
+const parseTokenList = (raw: string): string[] =>
+  raw
+    .split(',')
+    .map(t => t.trim())
+    .filter(Boolean);
+
+function TokenListInput({
+  label,
+  value,
+  onChange,
+  placeholder,
+  docKey = null,
+  className,
+  disabled,
+}: TokenListInputProps) {
+  const [draft, setDraft] = useState<string>((value || []).join(', '));
+
+  useEffect(() => {
+    const incoming = (value || []).map(v => v.trim()).filter(Boolean);
+    const current = parseTokenList(draft);
+    if (incoming.join('|') !== current.join('|')) {
+      setDraft(incoming.join(', '));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  return (
+    <TextInput
+      label={label}
+      docKey={docKey}
+      className={className}
+      value={draft}
+      disabled={disabled}
+      placeholder={placeholder}
+      onChange={raw => {
+        setDraft(raw);
+        const parsed = parseTokenList(raw);
+        onChange(parsed.length > 0 ? parsed : undefined);
+      }}
+    />
+  );
+}
 
 type Props = {
   jobConfig: JobConfig;
@@ -87,6 +146,71 @@ export default function SimpleJob({
   const isAudioModel = !!(modelArch?.group === 'audio');
   // text-generating models: samples are media in, text out (no size)
   const isLlmModel = !!(modelArch?.group === 'llm');
+
+  const hasRotationEnabled = useMemo(() => {
+    const rotTrain = jobConfig.config.process[0].train.dataset_rotation;
+    if (rotTrain?.enabled) return true;
+    return jobConfig.config.process[0].datasets.some(d => !d.is_reg && d.rotation?.enabled);
+  }, [jobConfig.config.process]);
+
+  const resolvedConceptPeers = useMemo(() => {
+    const processCfg = jobConfig.config.process[0];
+    const datasets = processCfg.datasets || [];
+    const trainCfg = processCfg.train;
+    const globalTrigger = processCfg.trigger_word?.trim() || '';
+    const globalClass = trainCfg.diff_output_preservation_class?.trim() || '';
+    const globalPeers = (trainCfg.inverse_dop_tokens || []).map(t => String(t).trim()).filter(Boolean);
+    const autoPeers = trainCfg.inverse_dop_auto_peers !== false;
+
+    const perDs = datasets.map((ds, idx) => {
+      const dsTrigger = ds.trigger_word?.trim() || '';
+      const dsCaption = ds.default_caption?.trim() || '';
+      const conceptToken = dsTrigger || dsCaption || globalTrigger || '';
+      const dopClass = ds.diff_output_preservation_class?.trim() || globalClass || '';
+      const rawGroup = ds.rotation_dataset_id || ds.rotation_group || ds.name || '';
+      const groupId = rawGroup.trim() !== '' ? rawGroup.trim() : null;
+      let label = (ds.rotation_label || ds.name || '').trim();
+      if (!label && ds.folder_path && ds.folder_path.trim() !== '') {
+        const parts = ds.folder_path.replace(/[\\/]+$/, '').split(/[\\/]/);
+        label = parts[parts.length - 1] || '';
+      }
+      if (!label) label = `Dataset ${idx + 1}`;
+      return { idx, ds, isReg: Boolean(ds.is_reg), conceptToken, dopClass, groupId, label };
+    });
+
+    return perDs
+      .filter(item => !item.isReg)
+      .map(item => {
+        const candidates: string[] = [];
+        if (Array.isArray(item.ds.inverse_dop_tokens)) {
+          candidates.push(...item.ds.inverse_dop_tokens);
+        } else {
+          if (autoPeers) {
+            for (const other of perDs) {
+              if (other.idx === item.idx || other.isReg) continue;
+              if (item.groupId !== null && other.groupId !== null && item.groupId === other.groupId) continue;
+              if (other.conceptToken) candidates.push(other.conceptToken);
+            }
+          }
+          candidates.push(...globalPeers);
+        }
+        const seen = new Set<string>();
+        const peers: string[] = [];
+        for (const cand of candidates) {
+          const s = String(cand).trim();
+          if (!s || s === item.conceptToken || seen.has(s)) continue;
+          seen.add(s);
+          peers.push(s);
+        }
+        return {
+          idx: item.idx,
+          label: item.label,
+          conceptToken: item.conceptToken,
+          dopClass: item.dopClass,
+          peers,
+        };
+      });
+  }, [jobConfig.config.process]);
 
   const taggedSampleArr: Record<string, any>[] | null = useMemo(() => {
     if (!modelArch) return null;
@@ -275,8 +399,7 @@ export default function SimpleJob({
                   }
                   setJobConfig(value, 'config.process[0].trigger_word');
                 }}
-                placeholder=""
-                required
+                placeholder="Optional if per-dataset Trigger Words are set"
               />
             )}
           </Card>
@@ -991,6 +1114,350 @@ export default function SimpleJob({
             </div>
           </Card>
         </div>
+        {!isLlmModel && !disableSections.includes('train.diff_output_preservation') && (
+          <div>
+            <Card
+              title="Inverse DOP (Multi-Concept)"
+              toggled={Boolean(jobConfig.config.process[0].train.inverse_dop)}
+              onToggle={enabled => {
+                if (enabled) {
+                  const trainCfg = jobConfig.config.process[0].train as Record<string, any>;
+                  setJobConfig(true, 'config.process[0].train.inverse_dop');
+                  for (const [key, defaultVal] of Object.entries(defaultInverseDOPFields)) {
+                    if (key !== 'inverse_dop' && trainCfg[key] === undefined) {
+                      setJobConfig(defaultVal, `config.process[0].train.${key}`);
+                    }
+                  }
+                } else {
+                  for (const key of Object.keys(defaultInverseDOPFields)) {
+                    setJobConfig(undefined, `config.process[0].train.${key}`);
+                  }
+                }
+              }}
+            >
+              {jobConfig.config.process[0].train.inverse_dop &&
+                (() => {
+                  const trainCfg = jobConfig.config.process[0].train;
+                  const invTeacher = trainCfg.inverse_dop_teacher_source || 'ema';
+                  const invMode = trainCfg.inverse_dop_mode || 'margin_repulsion';
+                  const hasTrainTextEncoderWarning = Boolean(trainCfg.train_text_encoder);
+                  const hasMissingEmaWarning = invTeacher === 'ema' && !trainCfg.ema_config?.use_ema;
+                  const hasLoraPreserveWarning =
+                    Boolean(trainCfg.inverse_dop_preserve_negative) && invTeacher === 'lora';
+                  const hasNoPeersWarning = !resolvedConceptPeers.some(p => p.peers.length > 0);
+                  const hasAnyWarning =
+                    hasTrainTextEncoderWarning ||
+                    hasMissingEmaWarning ||
+                    hasLoraPreserveWarning ||
+                    hasNoPeersWarning;
+                  const invDoc = getDoc('train.inverse_dop');
+
+                  return (
+                    <div className="space-y-4">
+                      {hasAnyWarning && (
+                        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-200 space-y-2">
+                          {hasTrainTextEncoderWarning && (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="flex items-center gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                                Inverse DOP is incompatible with Train Text Encoder.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setJobConfig(false, 'config.process[0].train.train_text_encoder')}
+                                className="px-2 py-1 rounded bg-amber-600/30 hover:bg-amber-600/50 text-amber-100 border border-amber-500/40 transition-colors"
+                              >
+                                Disable Train Text Encoder
+                              </button>
+                            </div>
+                          )}
+                          {hasMissingEmaWarning && (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="flex items-center gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                                EMA teacher source requires Use EMA to be enabled.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setJobConfig(true, 'config.process[0].train.ema_config.use_ema');
+                                  if (!trainCfg.ema_config?.ema_decay) {
+                                    setJobConfig(0.99, 'config.process[0].train.ema_config.ema_decay');
+                                  }
+                                }}
+                                className="px-2 py-1 rounded bg-amber-600/30 hover:bg-amber-600/50 text-amber-100 border border-amber-500/40 transition-colors"
+                              >
+                                Enable EMA (0.99)
+                              </button>
+                            </div>
+                          )}
+                          {hasLoraPreserveWarning && (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="flex items-center gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                                Preserve Negative Peer cannot use Current LoRA as the teacher source.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setJobConfig(false, 'config.process[0].train.inverse_dop_preserve_negative')
+                                }
+                                className="px-2 py-1 rounded bg-amber-600/30 hover:bg-amber-600/50 text-amber-100 border border-amber-500/40 transition-colors"
+                              >
+                                Disable Preserve Peer
+                              </button>
+                            </div>
+                          )}
+                          {hasNoPeersWarning && (
+                            <div className="flex items-center gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                              <span>
+                                No peer tokens resolved yet. Configure at least two non-regularization datasets with
+                                Trigger Words / Default Captions, or specify Global / Custom Peer Tokens.
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="bg-gray-900/70 border border-gray-800 rounded p-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-2 mb-2">
+                          <span className="text-gray-400 font-medium uppercase tracking-wide">
+                            Resolved Concept &amp; Peer Preview
+                          </span>
+                          {invDoc && (
+                            <button
+                              type="button"
+                              onClick={() => openDoc(invDoc)}
+                              className="inline-flex items-center gap-1 text-gray-400 hover:text-gray-200 transition-colors"
+                            >
+                              <Info className="w-3.5 h-3.5" />
+                              <span>Docs</span>
+                            </button>
+                          )}
+                        </div>
+                        {resolvedConceptPeers.length === 0 ? (
+                          <p className="text-gray-500">No non-regularization datasets configured.</p>
+                        ) : (
+                          <div className="flex flex-wrap gap-2">
+                            {resolvedConceptPeers.map(item => (
+                              <div
+                                key={item.idx}
+                                className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded bg-gray-950 border border-gray-800"
+                              >
+                                <span className="text-gray-400">{item.label}:</span>
+                                <span className={item.conceptToken ? 'text-blue-300 font-medium' : 'text-gray-500'}>
+                                  {item.conceptToken || '(no token)'}
+                                </span>
+                                {item.dopClass && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                                    IS {item.dopClass}
+                                  </span>
+                                )}
+                                <span
+                                  className={
+                                    item.peers.length > 0
+                                      ? 'px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20'
+                                      : 'px-1.5 py-0.5 rounded bg-gray-800 text-gray-400'
+                                  }
+                                >
+                                  NOT [{item.peers.length > 0 ? item.peers.join(', ') : 'none'}]
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div>
+                          <FormGroup label="Formulation">
+                            <SelectInput
+                              label="Inverse DOP Mode"
+                              docKey="train.inverse_dop_mode"
+                              value={invMode}
+                              onChange={value => {
+                                setJobConfig(value, 'config.process[0].train.inverse_dop_mode');
+                                const curMargin = trainCfg.inverse_dop_margin ?? 0.25;
+                                if (value !== 'orthogonal_delta' && curMargin <= 0) {
+                                  setJobConfig(0.25, 'config.process[0].train.inverse_dop_margin');
+                                } else if (value === 'orthogonal_delta' && curMargin >= 1) {
+                                  setJobConfig(0.25, 'config.process[0].train.inverse_dop_margin');
+                                }
+                              }}
+                              options={[
+                                { value: 'margin_repulsion', label: 'Margin Repulsion' },
+                                { value: 'orthogonal_delta', label: 'Orthogonal Delta' },
+                                { value: 'negative_guidance_target', label: 'Negative Guidance Target' },
+                              ]}
+                            />
+                            <NumberInput
+                              label="Loss Multiplier"
+                              className="pt-2"
+                              value={trainCfg.inverse_dop_multiplier ?? 0.5}
+                              onChange={value => {
+                                if (value != null) {
+                                  setJobConfig(value, 'config.process[0].train.inverse_dop_multiplier');
+                                }
+                              }}
+                              min={0}
+                            />
+                            <NumberInput
+                              label="Margin"
+                              className="pt-2"
+                              value={trainCfg.inverse_dop_margin ?? 0.25}
+                              onChange={value => {
+                                if (value != null) {
+                                  setJobConfig(value, 'config.process[0].train.inverse_dop_margin');
+                                }
+                              }}
+                              min={invMode === 'orthogonal_delta' ? -1 : 0.01}
+                              max={invMode === 'orthogonal_delta' ? 0.99 : undefined}
+                            />
+                          </FormGroup>
+                        </div>
+
+                        <div>
+                          <FormGroup label="Teacher &amp; Class Anchor">
+                            <SelectInput
+                              label="Peer Teacher Source"
+                              docKey="train.inverse_dop_teacher_source"
+                              value={invTeacher}
+                              onChange={value => {
+                                setJobConfig(value, 'config.process[0].train.inverse_dop_teacher_source');
+                                if (value === 'lora' && trainCfg.inverse_dop_preserve_negative) {
+                                  setJobConfig(false, 'config.process[0].train.inverse_dop_preserve_negative');
+                                }
+                              }}
+                              options={[
+                                { value: 'ema', label: 'EMA Weights (Recommended)' },
+                                { value: 'periodic_snapshot', label: 'Periodic Snapshot' },
+                                { value: 'base', label: 'Base Model' },
+                                { value: 'lora', label: 'Current LoRA' },
+                              ]}
+                            />
+                            {invTeacher === 'periodic_snapshot' && (
+                              <NumberInput
+                                label="Snapshot Every (Steps)"
+                                className="pt-2"
+                                value={trainCfg.inverse_dop_snapshot_every ?? 200}
+                                onChange={value => {
+                                  if (value != null) {
+                                    setJobConfig(value, 'config.process[0].train.inverse_dop_snapshot_every');
+                                  }
+                                }}
+                                min={1}
+                              />
+                            )}
+                            <TextInput
+                              label="Fallback DOP Class"
+                              className="pt-2"
+                              value={trainCfg.diff_output_preservation_class || ''}
+                              onChange={value =>
+                                setJobConfig(value, 'config.process[0].train.diff_output_preservation_class')
+                              }
+                              placeholder="eg. person, woman, man"
+                            />
+                          </FormGroup>
+                        </div>
+
+                        <div>
+                          <FormGroup label="Gating &amp; Warmup">
+                            <NumberInput
+                              label="Start Step"
+                              value={trainCfg.inverse_dop_start_step ?? 50}
+                              onChange={value => {
+                                if (value != null) {
+                                  setJobConfig(value, 'config.process[0].train.inverse_dop_start_step');
+                                }
+                              }}
+                              min={0}
+                            />
+                            <NumberInput
+                              label="Peer Min Steps"
+                              className="pt-2"
+                              value={trainCfg.inverse_dop_peer_min_steps ?? 0}
+                              onChange={value => {
+                                if (value != null) {
+                                  setJobConfig(value, 'config.process[0].train.inverse_dop_peer_min_steps');
+                                }
+                              }}
+                              min={0}
+                            />
+                            <NumberInput
+                              label="Min Delta Norm"
+                              className="pt-2"
+                              value={trainCfg.inverse_dop_min_delta_norm ?? 0.05}
+                              onChange={value => {
+                                if (value != null) {
+                                  setJobConfig(value, 'config.process[0].train.inverse_dop_min_delta_norm');
+                                }
+                              }}
+                              min={0}
+                            />
+                          </FormGroup>
+                        </div>
+
+                        <div>
+                          <FormGroup label="Peers &amp; Retention">
+                            <Checkbox
+                              label="Auto-Discover Peers"
+                              checked={trainCfg.inverse_dop_auto_peers ?? true}
+                              onChange={value => setJobConfig(value, 'config.process[0].train.inverse_dop_auto_peers')}
+                            />
+                            <TokenListInput
+                              label="Global Extra Peer Tokens"
+                              className="pt-2"
+                              value={trainCfg.inverse_dop_tokens}
+                              onChange={tokens => setJobConfig(tokens, 'config.process[0].train.inverse_dop_tokens')}
+                              placeholder="Optional comma-separated tokens"
+                            />
+                            <Checkbox
+                              label="Preserve Negative Peer"
+                              docKey="train.inverse_dop_preserve_negative"
+                              className="pt-2"
+                              checked={Boolean(trainCfg.inverse_dop_preserve_negative)}
+                              disabled={invTeacher === 'lora'}
+                              onChange={value =>
+                                setJobConfig(value, 'config.process[0].train.inverse_dop_preserve_negative')
+                              }
+                            />
+                            {trainCfg.inverse_dop_preserve_negative && (
+                              <>
+                                <NumberInput
+                                  label="Preserve Multiplier"
+                                  className="pt-2"
+                                  value={trainCfg.inverse_dop_preserve_multiplier ?? 0.5}
+                                  onChange={value => {
+                                    if (value != null) {
+                                      setJobConfig(value, 'config.process[0].train.inverse_dop_preserve_multiplier');
+                                    }
+                                  }}
+                                  min={0}
+                                />
+                                <NumberInput
+                                  label="Preserve Probability"
+                                  className="pt-2"
+                                  value={trainCfg.inverse_dop_preserve_prob ?? 1.0}
+                                  onChange={value => {
+                                    if (value != null) {
+                                      setJobConfig(value, 'config.process[0].train.inverse_dop_preserve_prob');
+                                    }
+                                  }}
+                                  min={0}
+                                  max={1}
+                                />
+                              </>
+                            )}
+                          </FormGroup>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+            </Card>
+          </div>
+        )}
         <div>
           {!isLlmModel && (
             <Card
@@ -1166,10 +1633,18 @@ export default function SimpleJob({
                     docKey={'train.pool_datasets'}
                     className="pt-1"
                     checked={jobConfig.config.process[0].train.pool_datasets || false}
+                    disabled={hasRotationEnabled}
                     onChange={value => {
-                      setJobConfig(value ? true : undefined, 'config.process[0].train.pool_datasets');
+                      if (!hasRotationEnabled) {
+                        setJobConfig(value ? true : undefined, 'config.process[0].train.pool_datasets');
+                      }
                     }}
                   />
+                  {hasRotationEnabled && (
+                    <p className="text-xs text-amber-400/90 mt-1">
+                      Disabled while Independent Shard Rotation is enabled.
+                    </p>
+                  )}
                 </div>
               </div>
             </Card>
@@ -1185,6 +1660,10 @@ export default function SimpleJob({
                       type="button"
                       onClick={() => {
                         const duplicated = objectCopy(dataset);
+                        delete duplicated.rotation_dataset_id;
+                        if (duplicated.rotation_label) {
+                          duplicated.rotation_label = `${duplicated.rotation_label} (copy)`;
+                        }
                         const datasets = [...jobConfig.config.process[0].datasets];
                         datasets.splice(i + 1, 0, duplicated);
                         setJobConfig(datasets, 'config.process[0].datasets');
@@ -1306,6 +1785,48 @@ export default function SimpleJob({
                         onChange={value => setJobConfig(value, `config.process[0].datasets[${i}].default_caption`)}
                         placeholder="eg. A photo of a cat"
                       />
+                      {!dataset.is_reg && (
+                        <>
+                          <TextInput
+                            label="Trigger Word"
+                            docKey="datasets.trigger_word"
+                            className="pt-2"
+                            value={dataset.trigger_word || ''}
+                            onChange={value =>
+                              setJobConfig(
+                                value.trim() === '' ? undefined : value,
+                                `config.process[0].datasets[${i}].trigger_word`,
+                              )
+                            }
+                            placeholder="Optional (inherits job Trigger Word)"
+                          />
+                          <TextInput
+                            label="DOP Class Override"
+                            docKey="datasets.diff_output_preservation_class"
+                            className="pt-2"
+                            value={dataset.diff_output_preservation_class || ''}
+                            onChange={value =>
+                              setJobConfig(
+                                value.trim() === '' ? undefined : value,
+                                `config.process[0].datasets[${i}].diff_output_preservation_class`,
+                              )
+                            }
+                            placeholder="Optional (inherits global DOP Class)"
+                          />
+                          {jobConfig.config.process[0].train.inverse_dop && (
+                            <TokenListInput
+                              label="Custom Peer Tokens"
+                              docKey="datasets.inverse_dop_tokens"
+                              className="pt-2"
+                              value={dataset.inverse_dop_tokens}
+                              onChange={tokens =>
+                                setJobConfig(tokens, `config.process[0].datasets[${i}].inverse_dop_tokens`)
+                              }
+                              placeholder="Auto peers (comma-separated to override)"
+                            />
+                          )}
+                        </>
+                      )}
                       <NumberInput
                         label="Caption Dropout Rate"
                         className="pt-2"
@@ -1353,7 +1874,22 @@ export default function SimpleJob({
                         <Checkbox
                           label="Is Regularization"
                           checked={dataset.is_reg || false}
-                          onChange={value => setJobConfig(value, `config.process[0].datasets[${i}].is_reg`)}
+                          onChange={value => {
+                            setJobConfig(value, `config.process[0].datasets[${i}].is_reg`);
+                            if (value) {
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].rotation`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].rotation_dataset_id`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].rotation_label`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].shard_size`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].num_shards`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].trigger_word`);
+                              setJobConfig(
+                                undefined,
+                                `config.process[0].datasets[${i}].diff_output_preservation_class`,
+                              );
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].inverse_dop_tokens`);
+                            }
+                          }}
                         />
                         {modelArch?.additionalSections?.includes('datasets.auto_frame_count') && (
                           <Checkbox
@@ -1466,6 +2002,519 @@ export default function SimpleJob({
                       </div>
                     )}
                   </div>
+                  {!dataset.is_reg && !isLlmModel && (
+                    <div className="mt-4 pt-3 border-t border-gray-700">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Checkbox
+                          label="Independent Shard Rotation"
+                          docKey="datasets.rotation"
+                          checked={Boolean(dataset.rotation?.enabled)}
+                          onChange={value => {
+                            if (value) {
+                              setJobConfig(
+                                objectCopy(defaultDatasetRotationConfig),
+                                `config.process[0].datasets[${i}].rotation`,
+                              );
+                              if (jobConfig.config.process[0].train.pool_datasets) {
+                                setJobConfig(undefined, 'config.process[0].train.pool_datasets');
+                              }
+                            } else {
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].rotation`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].shard_size`);
+                              setJobConfig(undefined, `config.process[0].datasets[${i}].num_shards`);
+                            }
+                          }}
+                        />
+                        {dataset.rotation?.enabled && (
+                          <span className="text-xs text-gray-400">
+                            Mode: <span className="text-gray-200">{dataset.rotation.trigger_mode || 'manual'}</span>
+                          </span>
+                        )}
+                      </div>
+                      {dataset.rotation?.enabled &&
+                        (() => {
+                          const rot = dataset.rotation;
+                          const triggerMode = rot.trigger_mode || 'manual';
+                          const partitionBy =
+                            rot.num_shards != null && rot.shard_size == null ? 'num_shards' : 'shard_size';
+                          return (
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mt-3 pt-3 border-t border-gray-700/70">
+                              <div>
+                                <FormGroup label="Sharding & Identity">
+                                  <TextInput
+                                    label="Rotation Label"
+                                    value={dataset.rotation_label || ''}
+                                    onChange={value =>
+                                      setJobConfig(
+                                        value.trim() === '' ? undefined : value,
+                                        `config.process[0].datasets[${i}].rotation_label`,
+                                      )
+                                    }
+                                    placeholder="Defaults to folder name"
+                                  />
+                                  <SelectInput
+                                    label="Partition By"
+                                    className="pt-2"
+                                    value={partitionBy}
+                                    onChange={value => {
+                                      if (value === 'num_shards') {
+                                        setJobConfig(
+                                          rot.num_shards ?? 4,
+                                          `config.process[0].datasets[${i}].rotation.num_shards`,
+                                        );
+                                        setJobConfig(null, `config.process[0].datasets[${i}].rotation.shard_size`);
+                                        setJobConfig(undefined, `config.process[0].datasets[${i}].shard_size`);
+                                      } else {
+                                        setJobConfig(
+                                          rot.shard_size ?? 16,
+                                          `config.process[0].datasets[${i}].rotation.shard_size`,
+                                        );
+                                        setJobConfig(null, `config.process[0].datasets[${i}].rotation.num_shards`);
+                                        setJobConfig(undefined, `config.process[0].datasets[${i}].num_shards`);
+                                      }
+                                    }}
+                                    options={[
+                                      { value: 'shard_size', label: 'Images per Shard' },
+                                      { value: 'num_shards', label: 'Fixed Shard Count' },
+                                    ]}
+                                  />
+                                  {partitionBy === 'num_shards' ? (
+                                    <NumberInput
+                                      label="Num Shards"
+                                      className="pt-2"
+                                      value={rot.num_shards ?? 4}
+                                      onChange={value => {
+                                        if (value != null) {
+                                          setJobConfig(value, `config.process[0].datasets[${i}].rotation.num_shards`);
+                                          setJobConfig(null, `config.process[0].datasets[${i}].rotation.shard_size`);
+                                        }
+                                      }}
+                                      min={1}
+                                      required
+                                    />
+                                  ) : (
+                                    <NumberInput
+                                      label="Shard Size"
+                                      className="pt-2"
+                                      value={rot.shard_size ?? 16}
+                                      onChange={value => {
+                                        if (value != null) {
+                                          setJobConfig(value, `config.process[0].datasets[${i}].rotation.shard_size`);
+                                          setJobConfig(null, `config.process[0].datasets[${i}].rotation.num_shards`);
+                                        }
+                                      }}
+                                      min={1}
+                                      required
+                                    />
+                                  )}
+                                  <SelectInput
+                                    label="Shard Strategy"
+                                    className="pt-2"
+                                    value={rot.shard_strategy || 'bucket_stratified'}
+                                    onChange={value =>
+                                      setJobConfig(value, `config.process[0].datasets[${i}].rotation.shard_strategy`)
+                                    }
+                                    options={[
+                                      { value: 'bucket_stratified', label: 'Bucket Stratified' },
+                                      { value: 'random', label: 'Random' },
+                                      { value: 'sequential', label: 'Sequential' },
+                                    ]}
+                                  />
+                                  <SelectInput
+                                    label="Rotation Order"
+                                    className="pt-2"
+                                    value={rot.rotation_order || 'round_robin'}
+                                    onChange={value =>
+                                      setJobConfig(value, `config.process[0].datasets[${i}].rotation.rotation_order`)
+                                    }
+                                    options={[
+                                      { value: 'round_robin', label: 'Round Robin' },
+                                      { value: 'random_no_repeat', label: 'Random (No Repeat)' },
+                                      { value: 'highest_last_loss', label: 'Highest Last Loss' },
+                                    ]}
+                                  />
+                                </FormGroup>
+                              </div>
+
+                              <div>
+                                <FormGroup label="Trigger Policy">
+                                  <SelectInput
+                                    label="Trigger Mode"
+                                    docKey="datasets.rotation.trigger_mode"
+                                    value={triggerMode}
+                                    onChange={value => {
+                                      setJobConfig(value, `config.process[0].datasets[${i}].rotation.trigger_mode`);
+                                      if (value === 'absolute_threshold' && rot.loss_threshold == null) {
+                                        setJobConfig(0.5, `config.process[0].datasets[${i}].rotation.loss_threshold`);
+                                      }
+                                    }}
+                                    options={[
+                                      { value: 'manual', label: 'Manual Only' },
+                                      { value: 'fixed_interval', label: 'Fixed Interval' },
+                                      { value: 'plateau', label: 'Plateau (Rolling Windows)' },
+                                      { value: 'slope', label: 'Slope (Flattening)' },
+                                      { value: 'relative_drop', label: 'Relative Drop' },
+                                      { value: 'absolute_threshold', label: 'Absolute Threshold' },
+                                    ]}
+                                  />
+                                  {triggerMode === 'fixed_interval' && (
+                                    <NumberInput
+                                      label="Interval Steps"
+                                      className="pt-2"
+                                      value={rot.interval_steps ?? 50}
+                                      onChange={value => {
+                                        if (value != null) {
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.interval_steps`,
+                                          );
+                                        }
+                                      }}
+                                      min={1}
+                                      required
+                                    />
+                                  )}
+                                  {triggerMode === 'plateau' && (
+                                    <>
+                                      <NumberInput
+                                        label="Min Improvement"
+                                        className="pt-2"
+                                        value={rot.min_improvement ?? 0.01}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.min_improvement`,
+                                            );
+                                          }
+                                        }}
+                                        min={0}
+                                      />
+                                      <NumberInput
+                                        label="Compare Window"
+                                        className="pt-2"
+                                        value={rot.compare_window_size ?? 20}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.compare_window_size`,
+                                            );
+                                          }
+                                        }}
+                                        min={1}
+                                      />
+                                    </>
+                                  )}
+                                  {triggerMode === 'slope' && (
+                                    <NumberInput
+                                      label="Min Slope"
+                                      className="pt-2"
+                                      value={rot.min_slope ?? 0.0001}
+                                      onChange={value => {
+                                        if (value != null) {
+                                          setJobConfig(value, `config.process[0].datasets[${i}].rotation.min_slope`);
+                                        }
+                                      }}
+                                      min={0}
+                                    />
+                                  )}
+                                  {triggerMode === 'relative_drop' && (
+                                    <>
+                                      <NumberInput
+                                        label="Decline Threshold"
+                                        className="pt-2"
+                                        value={rot.decline_threshold ?? 0.15}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.decline_threshold`,
+                                            );
+                                          }
+                                        }}
+                                        min={0}
+                                        max={1}
+                                      />
+                                      <NumberInput
+                                        label="Warmup Steps"
+                                        className="pt-2"
+                                        value={rot.warmup_steps ?? 25}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.warmup_steps`,
+                                            );
+                                          }
+                                        }}
+                                        min={1}
+                                      />
+                                    </>
+                                  )}
+                                  {triggerMode === 'absolute_threshold' && (
+                                    <NumberInput
+                                      label="Loss Threshold"
+                                      className="pt-2"
+                                      value={rot.loss_threshold ?? 0.5}
+                                      onChange={value => {
+                                        if (value != null) {
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.loss_threshold`,
+                                          );
+                                        }
+                                      }}
+                                      min={0}
+                                      required
+                                    />
+                                  )}
+                                  {triggerMode !== 'manual' && (
+                                    <>
+                                      <NumberInput
+                                        label="Min Steps / Shard"
+                                        className="pt-2"
+                                        value={rot.min_steps_per_shard ?? 30}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.min_steps_per_shard`,
+                                            );
+                                          }
+                                        }}
+                                        min={0}
+                                      />
+                                      <NumberInput
+                                        label="Max Steps / Shard"
+                                        className="pt-2"
+                                        value={rot.max_steps_per_shard ?? null}
+                                        onChange={value =>
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.max_steps_per_shard`,
+                                          )
+                                        }
+                                        placeholder="No cap"
+                                        min={Math.max(1, rot.min_steps_per_shard ?? 30)}
+                                        allowEmpty
+                                      />
+                                      {triggerMode !== 'fixed_interval' && (
+                                        <NumberInput
+                                          label="Patience"
+                                          className="pt-2"
+                                          value={rot.patience ?? 2}
+                                          onChange={value => {
+                                            if (value != null) {
+                                              setJobConfig(value, `config.process[0].datasets[${i}].rotation.patience`);
+                                            }
+                                          }}
+                                          min={1}
+                                        />
+                                      )}
+                                    </>
+                                  )}
+                                </FormGroup>
+                              </div>
+
+                              <div>
+                                <FormGroup label="Loss Accounting & Sampling">
+                                  <NumberInput
+                                    label="Sampling Weight"
+                                    value={rot.sampling_weight ?? 1.0}
+                                    onChange={value => {
+                                      if (value != null) {
+                                        setJobConfig(
+                                          value,
+                                          `config.process[0].datasets[${i}].rotation.sampling_weight`,
+                                        );
+                                      }
+                                    }}
+                                    min={0.01}
+                                  />
+                                  <NumberInput
+                                    label="Shard Seed"
+                                    className="pt-2"
+                                    value={rot.shard_seed ?? 42}
+                                    onChange={value => {
+                                      if (value != null) {
+                                        setJobConfig(value, `config.process[0].datasets[${i}].rotation.shard_seed`);
+                                      }
+                                    }}
+                                    min={0}
+                                  />
+                                  <Checkbox
+                                    label="Drop Stale Prefetched Samples"
+                                    className="pt-2"
+                                    checked={rot.strict_stale_drop ?? true}
+                                    onChange={value =>
+                                      setJobConfig(value, `config.process[0].datasets[${i}].rotation.strict_stale_drop`)
+                                    }
+                                  />
+                                  {triggerMode !== 'manual' && triggerMode !== 'fixed_interval' && (
+                                    <>
+                                      <Checkbox
+                                        label="Timestep-Normalized Loss"
+                                        className="pt-2"
+                                        checked={rot.timestep_normalize ?? true}
+                                        onChange={value =>
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.timestep_normalize`,
+                                          )
+                                        }
+                                      />
+                                      <SelectInput
+                                        label="Loss Averaging"
+                                        className="pt-2"
+                                        value={rot.loss_averaging || 'ema'}
+                                        onChange={value =>
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.loss_averaging`,
+                                          )
+                                        }
+                                        options={[
+                                          { value: 'ema', label: 'EMA' },
+                                          { value: 'sma', label: 'SMA' },
+                                        ]}
+                                      />
+                                      <NumberInput
+                                        label="Window Size"
+                                        className="pt-2"
+                                        value={rot.window_size ?? 20}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.window_size`,
+                                            );
+                                          }
+                                        }}
+                                        min={1}
+                                      />
+                                      <NumberInput
+                                        label="Max Loss CV"
+                                        className="pt-2"
+                                        value={rot.max_loss_cv ?? null}
+                                        onChange={value =>
+                                          setJobConfig(value, `config.process[0].datasets[${i}].rotation.max_loss_cv`)
+                                        }
+                                        placeholder="Disabled"
+                                        min={0.01}
+                                        allowEmpty
+                                      />
+                                      <NumberInput
+                                        label="Confidence Z"
+                                        className="pt-2"
+                                        value={rot.confidence_z ?? null}
+                                        onChange={value =>
+                                          setJobConfig(
+                                            value,
+                                            `config.process[0].datasets[${i}].rotation.confidence_z`,
+                                          )
+                                        }
+                                        placeholder="Disabled"
+                                        min={0}
+                                        allowEmpty
+                                      />
+                                    </>
+                                  )}
+                                </FormGroup>
+                              </div>
+
+                              <div>
+                                <FormGroup label="Dynamic Rebalancing">
+                                  <Checkbox
+                                    label="Dynamic Loss Rebalancing"
+                                    docKey="datasets.rotation.dynamic_weight"
+                                    checked={Boolean(rot.dynamic_weight)}
+                                    onChange={value =>
+                                      setJobConfig(value, `config.process[0].datasets[${i}].rotation.dynamic_weight`)
+                                    }
+                                  />
+                                  {rot.dynamic_weight && (
+                                    <>
+                                      <NumberInput
+                                        label="Rebalance Every (Steps)"
+                                        className="pt-2"
+                                        value={rot.weight_rebalance_every ?? 20}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.weight_rebalance_every`,
+                                            );
+                                          }
+                                        }}
+                                        min={1}
+                                      />
+                                      <NumberInput
+                                        label="Min Sampling Weight"
+                                        className="pt-2"
+                                        value={rot.min_sampling_weight ?? 0.5}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.min_sampling_weight`,
+                                            );
+                                          }
+                                        }}
+                                        min={0.05}
+                                      />
+                                      <NumberInput
+                                        label="Max Sampling Weight"
+                                        className="pt-2"
+                                        value={rot.max_sampling_weight ?? 2.0}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.max_sampling_weight`,
+                                            );
+                                          }
+                                        }}
+                                        min={Math.max(0.05, rot.min_sampling_weight ?? 0.5)}
+                                      />
+                                      <NumberInput
+                                        label="Weight Temperature"
+                                        className="pt-2"
+                                        value={rot.weight_temperature ?? 1.0}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.weight_temperature`,
+                                            );
+                                          }
+                                        }}
+                                        min={0.05}
+                                      />
+                                      <NumberInput
+                                        label="Weight EMA Alpha"
+                                        className="pt-2"
+                                        value={rot.weight_ema_alpha ?? 0.2}
+                                        onChange={value => {
+                                          if (value != null) {
+                                            setJobConfig(
+                                              value,
+                                              `config.process[0].datasets[${i}].rotation.weight_ema_alpha`,
+                                            );
+                                          }
+                                        }}
+                                        min={0.01}
+                                        max={1}
+                                      />
+                                    </>
+                                  )}
+                                </FormGroup>
+                              </div>
+                            </div>
+                          );
+                        })()}
+                    </div>
+                  )}
                 </div>
               ))}
               <button

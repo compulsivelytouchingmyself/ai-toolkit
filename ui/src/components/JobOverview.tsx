@@ -4,8 +4,8 @@ import useCPUInfo from '@/hooks/useCPUInfo';
 import GPUWidget from '@/components/GPUWidget';
 import CPUWidget from '@/components/CPUWidget';
 import FilesWidget from '@/components/FilesWidget';
-import { getTotalSteps } from '@/utils/jobs';
-import { Cpu, HardDrive, Info, Gauge } from 'lucide-react';
+import { getTotalSteps, rotateDatasetNow } from '@/utils/jobs';
+import { Cpu, HardDrive, Info, Gauge, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import useJobLog from '@/hooks/useJobLog';
 
@@ -30,6 +30,57 @@ export default function JobOverview({ job }: JobOverviewProps) {
   const totalSteps = getTotalSteps(job);
   const progress = (job.step / totalSteps) * 100;
   const isStopping = job.stop && job.status === 'running';
+  const [rotatingTarget, setRotatingTarget] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRotatingTarget(null);
+  }, [job.rotation_state]);
+
+  useEffect(() => {
+    if (!rotatingTarget) return;
+    const timer = setTimeout(() => setRotatingTarget(null), 3000);
+    return () => clearTimeout(timer);
+  }, [rotatingTarget]);
+
+  const rotationEntries = useMemo(() => {
+    if (!job.rotation_state) return [];
+    try {
+      const parsed = JSON.parse(job.rotation_state) as Record<string, any>;
+      if (!parsed || typeof parsed !== 'object') return [];
+      return Object.entries(parsed).map(([datasetId, info]) => {
+        const activeShard = typeof info?.active_shard === 'number' ? info.active_shard : 0;
+        const numShards = typeof info?.num_shards === 'number' ? info.num_shards : 1;
+        const stepsInShard = typeof info?.steps_in_shard === 'number' ? info.steps_in_shard : 0;
+        const switchCount = typeof info?.switch_count === 'number' ? info.switch_count : 0;
+        const samplingWeight = typeof info?.sampling_weight === 'number' ? info.sampling_weight : 1.0;
+        const rollingLoss = typeof info?.rolling_loss === 'number' ? info.rolling_loss : null;
+        const slope = typeof info?.slope === 'number' ? info.slope : null;
+        return {
+          datasetId: typeof info?.dataset_id === 'string' && info.dataset_id ? info.dataset_id : datasetId,
+          label: String(info?.label || datasetId),
+          activeShard,
+          numShards,
+          stepsInShard,
+          switchCount,
+          samplingWeight,
+          triggerMode: String(info?.trigger_mode || 'manual'),
+          rollingLoss,
+          slope,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }, [job.rotation_state]);
+
+  const handleRotate = async (target: string) => {
+    setRotatingTarget(target);
+    try {
+      await rotateDatasetNow(job.id, target);
+    } catch {
+      setRotatingTarget(null);
+    }
+  };
 
   const logLines: string[] = useMemo(() => {
     // Log is already terminal-rendered by useJobLog — one entry per line.
@@ -138,6 +189,64 @@ export default function JobOverview({ job }: JobOverviewProps) {
               </div>
             </div>
           </div>
+
+          {rotationEntries.length > 0 && (
+            <div className="bg-gray-950/70 border border-gray-800 rounded-lg p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-gray-300">
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Dataset Rotation</span>
+                </div>
+                {job.status === 'running' && !isStopping && (
+                  <button
+                    type="button"
+                    disabled={rotatingTarget !== null}
+                    onClick={() => handleRotate('all')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${rotatingTarget === 'all' ? 'animate-spin' : ''}`} />
+                    <span>Rotate All</span>
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                {rotationEntries.map(entry => {
+                  const isRotatingThis = rotatingTarget === entry.datasetId || rotatingTarget === 'all';
+                  return (
+                    <div
+                      key={entry.datasetId}
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-gray-900/80 border border-gray-800/80 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-gray-100">{entry.label}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-300">{entry.triggerMode}</span>
+                        <span className="text-blue-300">
+                          Shard {entry.activeShard + 1}/{entry.numShards}
+                        </span>
+                        <span className="text-gray-400">Steps: {entry.stepsInShard}</span>
+                        <span className="text-gray-400">Switches: {entry.switchCount}</span>
+                        <span className="text-gray-400">Weight: {entry.samplingWeight.toFixed(2)}x</span>
+                        {entry.rollingLoss !== null && (
+                          <span className="text-emerald-300">Loss: {entry.rollingLoss.toFixed(4)}</span>
+                        )}
+                      </div>
+                      {job.status === 'running' && !isStopping && (
+                        <button
+                          type="button"
+                          disabled={rotatingTarget !== null}
+                          onClick={() => handleRotate(entry.datasetId)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50 transition-colors"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isRotatingThis ? 'animate-spin' : ''}`} />
+                          <span>Rotate</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Log - Now using flex-grow to fill remaining space */}
           <div className="bg-gray-950 rounded-lg p-4 relative flex-grow min-h-60">

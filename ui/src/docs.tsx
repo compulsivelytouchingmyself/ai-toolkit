@@ -494,6 +494,155 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'datasets.trigger_word': {
+    title: 'Dataset Trigger Word',
+    description: (
+      <>
+        Optional per-dataset concept token that overrides the job-level trigger word for captions, standard DOP, and
+        multi-concept Inverse DOP. Use this when training multiple distinct characters, styles, or concepts in a single
+        LoRA (for example, Dataset 1 = <code>tony_char</code>, Dataset 2 = <code>jim_char</code>). If left empty, the
+        job-level Trigger Word (or the dataset&apos;s Default Caption when auto-peer discovery runs) is used.
+      </>
+    ),
+  },
+  'datasets.diff_output_preservation_class': {
+    title: 'DOP Class Override',
+    description: (
+      <>
+        Optional per-dataset parent class (for example <code>woman</code>, <code>man</code>, or{' '}
+        <code>oil painting</code>) used for both standard Differential Output Preservation and Inverse DOP
+        class-residual subtraction. Overrides the global DOP Preservation Class for samples from this dataset so
+        mixed-class multi-concept LoRAs preserve each concept&apos;s own parent class.
+      </>
+    ),
+  },
+  'datasets.inverse_dop_tokens': {
+    title: 'Custom Peer Tokens',
+    description: (
+      <>
+        Optional comma-separated list of negative peer tokens specific to this dataset (for example{' '}
+        <code>jim_char, alex_char</code>). Overrides auto-discovered peers for this dataset so you can explicitly control
+        which peer concepts this dataset pushes away from during Inverse DOP.
+      </>
+    ),
+  },
+  'datasets.rotation': {
+    title: 'Independent Shard Rotation',
+    description: (
+      <>
+        Splits this dataset into deterministic micro-shards backed by existing latent and text caches and rotates which
+        shard is active at optimizer-step boundaries without interrupting training, reloading weights, or resetting the
+        optimizer. Each dataset rotates independently so multi-concept training keeps every concept active while
+        refreshing its training evidence. Requires unpooled datasets (<code>Pool Datasets</code> disabled).
+      </>
+    ),
+  },
+  'datasets.rotation.trigger_mode': {
+    title: 'Rotation Trigger Mode',
+    description: (
+      <>
+        Controls when this dataset advances to its next micro-shard:
+        <ul className="list-disc pl-5 mt-2 space-y-1">
+          <li>
+            <strong>Manual Only</strong>: Rotate on demand from the active job screen or gear menu.
+          </li>
+          <li>
+            <strong>Fixed Interval</strong>: Rotate every <code>Interval Steps</code> steps spent on this dataset.
+          </li>
+          <li>
+            <strong>Plateau</strong>: Rotate when consecutive rolling loss windows fail to improve by{' '}
+            <code>Min Improvement</code>.
+          </li>
+          <li>
+            <strong>Slope</strong>: Rotate when the rolling loss slope flattens above <code>-Min Slope</code>.
+          </li>
+          <li>
+            <strong>Relative Drop</strong>: Rotate once rolling loss drops by at least <code>Decline Threshold</code>{' '}
+            below the shard&apos;s warmup baseline.
+          </li>
+          <li>
+            <strong>Absolute Threshold</strong>: Rotate once rolling loss falls below <code>Loss Threshold</code>.
+          </li>
+        </ul>
+      </>
+    ),
+  },
+  'datasets.rotation.dynamic_weight': {
+    title: 'Dynamic Loss-Based Rebalancing',
+    description: (
+      <>
+        Periodically adjusts this dataset&apos;s sampling probability across active datasets based on its
+        timestep-normalized reconstruction loss. Harder or drifting concepts receive higher sampling weight (bounded by
+        Min/Max Weight), while well-converged concepts back off automatically.
+      </>
+    ),
+  },
+  'train.inverse_dop': {
+    title: 'Inverse DOP (Multi-Concept)',
+    description: (
+      <>
+        Bounded contrastive regularization for multi-concept LoRAs: &ldquo;Token A <em>IS</em> Token A, <em>IS</em> its
+        parent class, and <em>IS NOT</em> Peer Token B.&rdquo; Subtracts the parent-class prediction so repulsion targets
+        peer-specific identity residuals without harming shared class knowledge. Incompatible with{' '}
+        <code>Train Text Encoder</code>.
+      </>
+    ),
+  },
+  'train.inverse_dop_mode': {
+    title: 'Inverse DOP Mode',
+    description: (
+      <>
+        Bounded formulation used to repel peer-specific residual features:
+        <ul className="list-disc pl-5 mt-2 space-y-1">
+          <li>
+            <strong>Margin Repulsion</strong> (Recommended): ReLU hinge on cosine similarity between current and peer
+            class-subtracted deltas. Stops pushing once similarity drops below <code>Margin</code>.
+          </li>
+          <li>
+            <strong>Orthogonal Delta</strong>: Minimizes squared cosine similarity between current and peer deltas,
+            encouraging orthogonal concept directions.
+          </li>
+          <li>
+            <strong>Negative Guidance Target</strong>: Pushes predictions toward a CFG-style target moved away from the
+            peer residual, scaled by <code>Margin</code>.
+          </li>
+        </ul>
+      </>
+    ),
+  },
+  'train.inverse_dop_teacher_source': {
+    title: 'Peer Teacher Source',
+    description: (
+      <>
+        Which model weights generate the detached peer prediction:
+        <ul className="list-disc pl-5 mt-2 space-y-1">
+          <li>
+            <strong>EMA Weights</strong> (Recommended): Uses the running EMA shadow weights (requires{' '}
+            <code>Use EMA</code> enabled) for smooth, stable peer references.
+          </li>
+          <li>
+            <strong>Periodic Snapshot</strong>: Evaluates a CPU-archived LoRA state snapshot refreshed every{' '}
+            <code>Snapshot Every</code> steps.
+          </li>
+          <li>
+            <strong>Base Model</strong>: Evaluates the frozen base model (adapter disabled) for known pretrained concepts.
+          </li>
+          <li>
+            <strong>Current LoRA</strong>: Evaluates the live LoRA weights under <code>torch.no_grad()</code>.
+          </li>
+        </ul>
+      </>
+    ),
+  },
+  'train.inverse_dop_preserve_negative': {
+    title: 'Preserve Negative Peer',
+    description: (
+      <>
+        Adds a detached preservation MSE loss anchoring the negative peer token&apos;s prediction to its teacher output.
+        Helps prevent catastrophic forgetting of peer concepts while training on another concept&apos;s samples.
+      </>
+    ),
+  },
 };
 
 export const getDoc = (key: string | null | undefined): ConfigDoc | null => {

@@ -1,7 +1,7 @@
 'use client';
 import { isMac } from '@/helpers/basic';
 import { defaultSampleConfig } from '@/helpers/defaultSamples';
-import { JobConfig, SampleConfig, DatasetConfig, SliderConfig } from '@/types';
+import { JobConfig, SampleConfig, DatasetConfig, SliderConfig, DatasetRotationConfig } from '@/types';
 
 export const defaultDatasetConfig: DatasetConfig = {
   folder_path: '/path/to/images/folder',
@@ -20,6 +20,59 @@ export const defaultDatasetConfig: DatasetConfig = {
   flip_x: false,
   flip_y: false,
   num_repeats: 1,
+};
+
+export const defaultDatasetRotationConfig: DatasetRotationConfig = {
+  enabled: true,
+  trigger_mode: 'manual',
+  shard_size: 16,
+  num_shards: null,
+  shard_seed: 42,
+  shard_strategy: 'bucket_stratified',
+  rotation_order: 'round_robin',
+  strict_stale_drop: true,
+  sampling_weight: 1.0,
+  timestep_normalize: true,
+  num_timestep_bins: 10,
+  timestep_bin_ema_decay: 0.98,
+  loss_averaging: 'ema',
+  ema_alpha: null,
+  window_size: 20,
+  compare_window_size: 20,
+  warmup_steps: 25,
+  min_improvement: 0.01,
+  decline_threshold: 0.15,
+  loss_threshold: null,
+  min_slope: 0.0001,
+  patience: 2,
+  min_steps_per_shard: 30,
+  max_steps_per_shard: null,
+  interval_steps: 50,
+  max_loss_cv: null,
+  confidence_z: null,
+  dynamic_weight: false,
+  weight_rebalance_every: 20,
+  min_sampling_weight: 0.5,
+  max_sampling_weight: 2.0,
+  weight_ema_alpha: 0.2,
+  weight_temperature: 1.0,
+};
+
+export const defaultInverseDOPFields = {
+  inverse_dop: true,
+  inverse_dop_auto_peers: true,
+  inverse_dop_tokens: null as string[] | null,
+  inverse_dop_teacher_source: 'ema' as 'ema' | 'lora' | 'periodic_snapshot' | 'base',
+  inverse_dop_mode: 'margin_repulsion' as 'margin_repulsion' | 'orthogonal_delta' | 'negative_guidance_target',
+  inverse_dop_multiplier: 0.5,
+  inverse_dop_margin: 0.25,
+  inverse_dop_start_step: 50,
+  inverse_dop_peer_min_steps: 0,
+  inverse_dop_min_delta_norm: 0.05,
+  inverse_dop_snapshot_every: 200,
+  inverse_dop_preserve_negative: false,
+  inverse_dop_preserve_multiplier: 0.5,
+  inverse_dop_preserve_prob: 1.0,
 };
 
 export const defaultSliderConfig: SliderConfig = {
