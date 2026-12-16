@@ -22,6 +22,7 @@ const SKIPPED_DIRECTORIES = new Set([
 ]);
 
 type ImageInfo = {
+  datasetName: string;
   filePath: string;
   relativePath: string;
   width: number;
@@ -103,7 +104,7 @@ async function findImages(dir: string, root: string, visited = new Set<string>()
   return images;
 }
 
-async function inspectImage(filePath: string, datasetFolder: string): Promise<ImageInfo> {
+async function inspectImage(filePath: string, datasetFolder: string, datasetName: string): Promise<ImageInfo> {
   const raw = await runTool(bundledTool('ffprobe'), [
     '-v',
     'error',
@@ -122,15 +123,20 @@ async function inspectImage(filePath: string, datasetFolder: string): Promise<Im
   if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
     throw new Error('FFprobe did not return valid image dimensions');
   }
+  const rel = path.relative(datasetFolder, filePath);
   return {
+    datasetName,
     filePath,
-    relativePath: path.relative(datasetFolder, filePath),
+    relativePath: `${datasetName}/${rel}`,
     width,
     height,
   };
 }
 
-async function inventory(datasetFolder: string): Promise<{ images: ImageInfo[]; failures: string[] }> {
+async function inventory(
+  datasetFolder: string,
+  datasetName: string,
+): Promise<{ images: ImageInfo[]; failures: string[] }> {
   const realRoot = await fs.promises.realpath(datasetFolder);
   const files = (await findImages(datasetFolder, realRoot)).sort((a, b) => a.localeCompare(b));
   const images: ImageInfo[] = [];
@@ -138,14 +144,30 @@ async function inventory(datasetFolder: string): Promise<{ images: ImageInfo[]; 
   // Deliberately sequential: dataset preparation should not swamp a small workstation.
   for (const filePath of files) {
     try {
-      images.push(await inspectImage(filePath, datasetFolder));
+      images.push(await inspectImage(filePath, datasetFolder, datasetName));
     } catch (error) {
       failures.push(
-        `${path.relative(datasetFolder, filePath)}: ${error instanceof Error ? error.message : String(error)}`,
+        `${datasetName}/${path.relative(datasetFolder, filePath)}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
   return { images, failures };
+}
+
+async function resolveTargetDatasets(datasetsRoot: string, body: any): Promise<string[]> {
+  if (Array.isArray(body?.datasetNames) && body.datasetNames.length > 0) {
+    return body.datasetNames
+      .filter((name: unknown): name is string => typeof name === 'string' && name.trim() !== '')
+      .map((name: string) => name.trim());
+  }
+  if (typeof body?.datasetName === 'string' && body.datasetName.trim() !== '') {
+    return [body.datasetName.trim()];
+  }
+  const entries = await fs.promises.readdir(datasetsRoot, { withFileTypes: true });
+  return entries
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map(entry => entry.name)
+    .sort((a, b) => a.localeCompare(b));
 }
 
 async function invalidateImageCaches(image: ImageInfo): Promise<{ removed: number; failures: string[] }> {
@@ -224,29 +246,39 @@ async function replaceWithCommonSize(
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const datasetName = body?.datasetName;
     const action = body?.action;
-    if (typeof datasetName !== 'string' || datasetName.trim() === '') {
-      return NextResponse.json({ error: 'Invalid dataset name' }, { status: 400 });
-    }
     if (action !== 'analyze' && action !== 'apply') {
       return NextResponse.json({ error: 'Action must be analyze or apply' }, { status: 400 });
     }
 
     const datasetsRoot = path.resolve(await getDatasetsRoot());
-    const datasetFolder = path.resolve(datasetsRoot, datasetName);
-    if (path.dirname(datasetFolder) !== datasetsRoot || datasetFolder === datasetsRoot) {
-      return NextResponse.json({ error: 'Invalid dataset name' }, { status: 400 });
-    }
-    const stat = await fs.promises.stat(datasetFolder).catch(() => null);
-    if (!stat?.isDirectory()) {
-      return NextResponse.json({ error: `Dataset '${datasetName}' was not found` }, { status: 404 });
+    const targetDatasetNames = await resolveTargetDatasets(datasetsRoot, body);
+    if (targetDatasetNames.length === 0) {
+      return NextResponse.json({ error: 'No datasets were found to analyze' }, { status: 404 });
     }
 
-    const { images, failures: inspectionFailures } = await inventory(datasetFolder);
+    const images: ImageInfo[] = [];
+    const inspectionFailures: string[] = [];
+    let inspectedDatasets = 0;
+
+    for (const datasetName of targetDatasetNames) {
+      const datasetFolder = path.resolve(datasetsRoot, datasetName);
+      if (path.dirname(datasetFolder) !== datasetsRoot || datasetFolder === datasetsRoot) {
+        return NextResponse.json({ error: `Invalid dataset name: ${datasetName}` }, { status: 400 });
+      }
+      const stat = await fs.promises.stat(datasetFolder).catch(() => null);
+      if (!stat?.isDirectory()) {
+        return NextResponse.json({ error: `Dataset '${datasetName}' was not found` }, { status: 404 });
+      }
+      inspectedDatasets += 1;
+      const result = await inventory(datasetFolder, datasetName);
+      images.push(...result.images);
+      inspectionFailures.push(...result.failures);
+    }
+
     if (images.length === 0) {
       return NextResponse.json(
-        { error: inspectionFailures[0] || 'No supported still images were found in this dataset' },
+        { error: inspectionFailures[0] || 'No supported still images were found across the selected datasets' },
         { status: 400 },
       );
     }
@@ -261,6 +293,8 @@ export async function POST(request: Request) {
 
     if (action === 'analyze') {
       return NextResponse.json({
+        datasetCount: inspectedDatasets,
+        datasetNames: targetDatasetNames,
         imageCount: images.length,
         recommendedWidth: recommendation.width,
         recommendedHeight: recommendation.height,
@@ -301,6 +335,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       processed,
       requested: images.length,
+      datasetCount: inspectedDatasets,
       width,
       height,
       invalidatedCacheFiles,

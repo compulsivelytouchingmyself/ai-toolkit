@@ -16,6 +16,8 @@ export type CropGeometry = {
   removedFraction: number;
 };
 
+const mean = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+
 const median = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
@@ -24,9 +26,8 @@ const median = (values: number[]) => {
 };
 
 /**
- * Find the densest aspect-ratio neighborhood, then use its median rather than
- * an arbitrary preset. Log distance treats portrait and landscape ratios
- * symmetrically: 2:3 is as far from 1:1 as 3:2 is.
+ * Find the densest aspect-ratio neighborhood for reporting how many images
+ * cluster around the dominant ratio.
  */
 export function dominantAspectRatio(images: ImageDimensions[], tolerance = 0.08) {
   if (!images.length) throw new Error('At least one image is required');
@@ -50,27 +51,76 @@ export function dominantAspectRatio(images: ImageDimensions[], tolerance = 0.08)
   return { ratio: median(best!.members), matchingImages: best!.members.length };
 }
 
+/**
+ * Recommend one common WIDTHxHEIGHT across all images:
+ * - Target short edge averages the upper half of image short edges so smaller
+ *   images scale up to match the larger images rather than shrinking large ones.
+ * - Target aspect ratio minimizes total cropped area across all images.
+ */
 export function recommendCommonDimensions(images: ImageDimensions[], divisor = 64): CommonDimensions {
+  if (!images.length) throw new Error('At least one image is required');
+
+  const sortedShortEdges = images.map(image => Math.min(image.width, image.height)).sort((a, b) => a - b);
+  const largerShortEdges = sortedShortEdges.slice(Math.floor(sortedShortEdges.length / 2));
+  const shortEdge = Math.max(divisor, Math.round(mean(largerShortEdges) / divisor) * divisor);
+
+  const ratios = images.map(image => image.width / image.height);
+  const geometricMeanRatio = Math.exp(mean(ratios.map(ratio => Math.log(ratio))));
   const dominant = dominantAspectRatio(images);
-  const shortEdge = Math.max(
-    divisor,
-    Math.floor(median(images.map(image => Math.min(image.width, image.height))) / divisor) * divisor,
+
+  const candidateRatios = Array.from(
+    new Set([
+      ...ratios,
+      median(ratios),
+      geometricMeanRatio,
+      dominant.ratio,
+    ]),
   );
-  let width: number;
-  let height: number;
-  if (dominant.ratio >= 1) {
-    height = shortEdge;
-    width = Math.max(divisor, Math.round((shortEdge * dominant.ratio) / divisor) * divisor);
-  } else {
-    width = shortEdge;
-    height = Math.max(divisor, Math.round(shortEdge / dominant.ratio / divisor) * divisor);
+
+  const candidatePairs = new Map<string, { width: number; height: number }>();
+  for (const ratio of candidateRatios) {
+    let width: number;
+    let height: number;
+    if (ratio >= 1) {
+      height = shortEdge;
+      width = Math.max(divisor, Math.round((shortEdge * ratio) / divisor) * divisor);
+    } else {
+      width = shortEdge;
+      height = Math.max(divisor, Math.round(shortEdge / ratio / divisor) * divisor);
+    }
+    candidatePairs.set(`${width}x${height}`, { width, height });
   }
+
+  let bestPair: { width: number; height: number; avgCrop: number; maxCrop: number } | null = null;
+  for (const { width, height } of candidatePairs.values()) {
+    let totalCrop = 0;
+    let maxCrop = 0;
+    for (const image of images) {
+      const removed = cropForAspectRatio(image.width, image.height, width, height).removedFraction;
+      totalCrop += removed;
+      if (removed > maxCrop) maxCrop = removed;
+    }
+    const avgCrop = totalCrop / images.length;
+    if (
+      !bestPair ||
+      avgCrop < bestPair.avgCrop - 1e-9 ||
+      (Math.abs(avgCrop - bestPair.avgCrop) <= 1e-9 && maxCrop < bestPair.maxCrop)
+    ) {
+      bestPair = { width, height, avgCrop, maxCrop };
+    }
+  }
+
+  const chosen = bestPair!;
+  const chosenRatio = chosen.width / chosen.height;
+  const maxLogDistance = Math.log(1.08);
+  const matchingImages = ratios.filter(ratio => Math.abs(Math.log(ratio / chosenRatio)) <= maxLogDistance).length;
+
   return {
-    width,
-    height,
-    aspectRatio: width / height,
-    sourceAspectRatio: dominant.ratio,
-    matchingImages: dominant.matchingImages,
+    width: chosen.width,
+    height: chosen.height,
+    aspectRatio: chosenRatio,
+    sourceAspectRatio: chosenRatio,
+    matchingImages,
   };
 }
 
