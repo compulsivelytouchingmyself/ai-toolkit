@@ -63,7 +63,14 @@ export const getHFToken = async () => {
       key: key,
     },
   });
-  token = '';
+  // Provider images commonly inject the Hub token into the process environment.
+  // Keep an explicitly saved Toolkit setting authoritative, but allow fresh
+  // installations to use the existing environment credential immediately.
+  token =
+    process.env.HF_TOKEN?.trim() ||
+    process.env.HUGGING_FACE_HUB_TOKEN?.trim() ||
+    process.env.HUGGINGFACE_TOKEN?.trim() ||
+    '';
   if (row?.value && row.value !== '') {
     token = row.value;
   }
