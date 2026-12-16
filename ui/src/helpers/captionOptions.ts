@@ -38,7 +38,10 @@ const extensionsVideo = ['mp4', 'mov', 'webm', 'mkv', 'avi'];
 
 const defaultExtensions = [...extensionsImage];
 
-const defaultImageCaptionPrompt = "Caption this image as if you were going to try to generate it with an image generator. Be thorough and describe everything in the image. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". Start out with things like \"A person on the beach\" or \"A black dragon\". No preamble. Just get to the point.";
+export const defaultImageCaptionPrompt = `You are generating prompts for a modern image generation training set. Because your prompt will be going directly in a training set, do not make commentary. Do not respond to me. Produce only training-ready prompts. Do not break the fourth wall.
+Create prompt for the image- The image generator prefers conversational style prompts.
+Have your prompt reflect the layout of objects within frame, activities, moods on subjects, background, lighting, camera details, and composition.
+Make only confidence-based decisions in your prompts. Do not assume, infer, or guess. Your prompts need to reflect what can actually be seen in the image.`;
 
 const defaultVideoCaptionPrompt = "Caption this video as if you were going to try to generate it with a video generator. Describe the visual content, how it moves and changes over time, and the camera work. Also describe the audio, including any speech, music, or sound effects, and transcribe spoken dialogue verbatim in quotes. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". No preamble. Just get to the point.";
 
@@ -158,7 +161,7 @@ export const captionerTypes: CaptionOption[] = [
         label: 'Qwen3-VL',
         group: 'image',
         defaults: {
-            'config.process[0].caption.model_name_or_path': ['Qwen/Qwen3-VL-8B-Instruct', defaultNameOrPath],
+            'config.process[0].caption.model_name_or_path': ['huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated', defaultNameOrPath],
             'config.process[0].caption.extensions': [extensionsImage, defaultExtensions],
             'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
             'config.process[0].caption.max_res': [512, undefined],

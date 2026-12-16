@@ -1,5 +1,5 @@
 import { CaptionJobConfig } from "@/types";
-import { captionerTypes } from "./captionOptions";
+import { captionerTypes, defaultImageCaptionPrompt } from "./captionOptions";
 
 
 export const defaultCaptionJobConfig: CaptionJobConfig = {
@@ -8,25 +8,23 @@ export const defaultCaptionJobConfig: CaptionJobConfig = {
     name: 'Caption Directory',
     process: [
       {
-        type: 'Qwen3OmniCaptioner',
+        type: 'Qwen3VLCaptioner',
         sqlite_db_path: './aitk_db.db',
         device: 'cuda',
         caption: {
-          model_name_or_path: 'ai-toolkit/Qwen3-Omni-30B-A3B-Thinking',
+          model_name_or_path: 'huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated',
           dtype: 'bf16',
           quantize: true,
           qtype: 'convrot8',
           low_vram: false,
-          extensions: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'jpg', 'jpeg', 'png', 'bmp', 'webp', 'mp3', 'wav', 'flac', 'ogg'],
+          extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp'],
           path_to_caption: '',
           recaption: false,
-          compile: true,
+          compile: false,
           caption_extension: 'txt',
-          caption_prompt:
-            "Caption this video as if you were going to try to generate it with a video generator. Describe the visual content, how it moves and changes over time, and the camera work. Also describe the audio, including any speech, music, or sound effects, and transcribe spoken dialogue verbatim in quotes. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". No preamble. Just get to the point.",
+          caption_prompt: defaultImageCaptionPrompt,
           max_res: 512,
-          max_new_tokens: 512,
-          batch_size: 1,
+          max_new_tokens: 128,
         },
       },
     ],
