@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { ChangeEvent, useRef, useState } from 'react';
 import { Modal } from '@/components/Modal';
 import Link from 'next/link';
 import { TextInput } from '@/components/formInputs';
@@ -12,12 +12,16 @@ import { TopBar, MainContent } from '@/components/layout';
 import UniversalTable, { TableColumn } from '@/components/UniversalTable';
 import { apiClient } from '@/utils/api';
 import { useRouter } from 'next/navigation';
+import { Loader2, Upload } from 'lucide-react';
 
 export default function Datasets() {
   const router = useRouter();
   const { datasets, status, refreshDatasets } = useDatasetList();
   const [newDatasetName, setNewDatasetName] = useState('');
   const [isNewDatasetModalOpen, setIsNewDatasetModalOpen] = useState(false);
+  const [importingZip, setImportingZip] = useState(false);
+  const [importProgress, setImportProgress] = useState<number | null>(null);
+  const zipInputRef = useRef<HTMLInputElement>(null);
 
   // Transform datasets array into rows with objects
   const tableRows = datasets.map(dataset => ({
@@ -110,6 +114,34 @@ export default function Datasets() {
     });
   };
 
+  const importZip = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || importingZip) return;
+
+    setImportingZip(true);
+    setImportProgress(0);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const result = await apiClient
+        .post('/api/datasets/importZip', formData, {
+          onUploadProgress: progress => {
+            if (progress.total) setImportProgress(Math.round((progress.loaded / progress.total) * 100));
+          },
+        })
+        .then(response => response.data as { name: string; fileCount: number });
+      await refreshDatasets();
+      router.push(`/datasets/${encodeURIComponent(result.name)}`);
+    } catch (error: any) {
+      const message = error?.response?.data?.error || error?.message || 'Failed to import dataset ZIP';
+      window.alert(message);
+    } finally {
+      setImportingZip(false);
+      setImportProgress(null);
+    }
+  };
+
   return (
     <>
       <TopBar>
@@ -117,7 +149,17 @@ export default function Datasets() {
           <h1 className="text-base sm:text-lg">Datasets</h1>
         </div>
         <div className="flex-1"></div>
-        <div>
+        <div className="flex items-center gap-2">
+          <input ref={zipInputRef} type="file" accept=".zip,application/zip" className="hidden" onChange={importZip} />
+          <Button
+            className="text-white bg-violet-700 px-2 sm:px-3 py-1 rounded-md hover:bg-violet-600 disabled:opacity-60 transition-colors text-sm sm:text-base whitespace-nowrap inline-flex items-center gap-1.5"
+            disabled={importingZip}
+            onClick={() => zipInputRef.current?.click()}
+            title="Import a dataset ZIP; the ZIP filename becomes the dataset name"
+          >
+            {importingZip ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+            {importingZip && importProgress !== null ? `${importProgress}%` : '.zip'}
+          </Button>
           <Button
             className="text-white bg-slate-600 px-2 sm:px-3 py-1 rounded-md hover:bg-slate-500 transition-colors text-sm sm:text-base whitespace-nowrap"
             onClick={() => openNewDatasetModal()}

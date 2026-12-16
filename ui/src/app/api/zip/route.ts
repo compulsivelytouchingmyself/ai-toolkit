@@ -63,7 +63,7 @@ async function zipDataset(datasetName: string, captionsOnly: boolean) {
   // but still under datasetsRoot so /api/files/[...filePath] is allowed to serve it.
   const zipDir = path.join(datasetsRoot, '.zips');
   await fsp.mkdir(zipDir, { recursive: true });
-  const outputPath = path.join(zipDir, `${safeName}_${captionsOnly ? 'captions' : 'dataset'}.zip`);
+  const outputPath = path.join(zipDir, captionsOnly ? `${safeName}_captions.zip` : `${safeName}.zip`);
   await fsp.rm(outputPath, { force: true });
 
   await new Promise<void>((resolve, reject) => {
