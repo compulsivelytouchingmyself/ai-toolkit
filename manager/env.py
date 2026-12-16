@@ -731,7 +731,7 @@ def write_sitecustomize(dry_run=False, spec=None):
 
 def sync(spec, detection, dry_run=False, force=False):
     """Bring the environment fully up to date for this checkout."""
-    from . import ffmpeg, gitwin, migrations, nodejs, uvbin
+    from . import ffmpeg, gitwin, migrations, nodejs, systemdeps, uvbin
 
     for note in spec.notes:
         warn(note)
@@ -751,6 +751,11 @@ def sync(spec, detection, dry_run=False, force=False):
     changed_torch = ensure_torch(spec, dry_run=dry_run)
     # a torch reinstall can clobber pinned deps; force req pass afterwards
     ensure_requirements(spec, dry_run=dry_run, force=force or changed_torch)
+    if not systemdeps.ensure_image_runtime(dry_run=dry_run):
+        die(
+            "Environment setup cannot complete because OpenCV cannot load. Run: %s"
+            % systemdeps.repair_command()
+        )
     ffmpeg.ensure_ffmpeg(detection, dry_run=dry_run, spec=spec)
     nodejs.ensure_node(detection, dry_run=dry_run)
     nodejs.ensure_ui_deps(dry_run=dry_run, force=force)

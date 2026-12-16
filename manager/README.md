@@ -59,7 +59,13 @@ python3 -m manager doctor      # diagnose problems
   `build_and_start`; the latter still exists for the manual
   `cd ui && npm run build_and_start` flow in the README and calls the same
   non-writing install via `npm run install_deps`.
-- **Nothing global is ever installed.** FFmpeg (shared builds — the libs
+- **Host libraries are repaired only when required.** On Linux, OpenCV's wheel
+  needs `libGL.so.1`; minimal cloud images often omit it. Install/update/sync
+  probe a real `cv2` import and, when running as root or passwordless sudo,
+  install the appropriate `libGL` and GLib packages through apt/dnf/yum/apk.
+  Launch performs the same guard, and doctor reports the exact manual command
+  when the host does not permit package installation.
+- **Bundled tools do not require global installs.** FFmpeg (shared builds — the libs
   torchcodec dlopens) goes to `.ffmpeg/` ([ffmpeg.py](ffmpeg.py)), Node
   (when the system lacks >= 20) to `.node/` ([nodejs.py](nodejs.py)), the uv
   binary (when absent) to `.uv/` ([uvbin.py](uvbin.py)) with uv-managed

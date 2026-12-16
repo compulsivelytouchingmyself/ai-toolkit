@@ -4,7 +4,7 @@ import os
 import subprocess
 import threading
 
-from . import ffmpeg, nodejs
+from . import ffmpeg, nodejs, systemdeps
 from .util import (
     IS_LINUX,
     IS_WINDOWS,
@@ -71,6 +71,12 @@ def _open_browser_when_ready(stop_event):
 def launch_ui(open_browser=True):
     if not os.path.isfile(venv_python()):
         die("No Python environment found. Run: python3 -m manager install")
+
+    if not systemdeps.ensure_image_runtime():
+        die(
+            "OpenCV cannot load its Linux system runtime. Run: %s"
+            % systemdeps.repair_command()
+        )
 
     node_exe, _ = nodejs.have_usable_node()
     if not node_exe:

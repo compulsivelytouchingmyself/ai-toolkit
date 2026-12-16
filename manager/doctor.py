@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from . import detect as detect_mod
-from . import env, ffmpeg, gitops, nodejs
+from . import env, ffmpeg, gitops, nodejs, systemdeps
 from .util import REPO_ROOT, clean_env, find_uv, venv_dir, venv_python
 
 
@@ -121,6 +121,11 @@ def run_doctor():
                 )
             except (OSError, subprocess.TimeoutExpired):
                 _check("torch sees gpu", False, "could not query")
+
+    image_runtime_ok, image_runtime_detail = systemdeps.image_runtime_status()
+    if not image_runtime_ok:
+        image_runtime_detail += "; run: %s" % systemdeps.repair_command()
+    _check("opencv runtime", image_runtime_ok, image_runtime_detail)
 
     node_exe, node_major = nodejs.have_usable_node()
     if node_exe and node_exe == nodejs.local_node_exe() and nodejs.local_node_stale():
