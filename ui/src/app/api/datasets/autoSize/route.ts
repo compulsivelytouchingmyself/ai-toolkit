@@ -4,6 +4,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { getDatasetsRoot } from '@/server/settings';
+import { cropForAspectRatio, recommendCommonDimensions } from '@/server/datasetAutoSize';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -25,7 +26,6 @@ type ImageInfo = {
   relativePath: string;
   width: number;
   height: number;
-  cropFraction: number;
 };
 
 function toolkitRoot(): string {
@@ -127,7 +127,6 @@ async function inspectImage(filePath: string, datasetFolder: string): Promise<Im
     relativePath: path.relative(datasetFolder, filePath),
     width,
     height,
-    cropFraction: 1 - Math.min(width, height) / Math.max(width, height),
   };
 }
 
@@ -141,17 +140,12 @@ async function inventory(datasetFolder: string): Promise<{ images: ImageInfo[]; 
     try {
       images.push(await inspectImage(filePath, datasetFolder));
     } catch (error) {
-      failures.push(`${path.relative(datasetFolder, filePath)}: ${error instanceof Error ? error.message : String(error)}`);
+      failures.push(
+        `${path.relative(datasetFolder, filePath)}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
   return { images, failures };
-}
-
-function recommendedSquareSize(images: ImageInfo[]): number {
-  const shortEdges = images.map(image => Math.min(image.width, image.height)).sort((a, b) => a - b);
-  const median = shortEdges[Math.floor(shortEdges.length / 2)] || 512;
-  // Training resolutions usually prefer clean divisibility. Never recommend zero for tiny source art.
-  return Math.max(64, Math.floor(median / 64) * 64);
 }
 
 async function invalidateImageCaches(image: ImageInfo): Promise<{ removed: number; failures: string[] }> {
@@ -177,17 +171,32 @@ async function invalidateImageCaches(image: ImageInfo): Promise<{ removed: numbe
   return { removed, failures };
 }
 
-async function replaceWithSquare(
+async function replaceWithCommonSize(
   image: ImageInfo,
-  size: number,
+  width: number,
+  height: number,
 ): Promise<{ invalidatedCacheFiles: number; cacheFailures: string[] }> {
   const extension = path.extname(image.filePath);
   const stem = path.basename(image.filePath, extension);
   const token = randomUUID();
   const temporary = path.join(path.dirname(image.filePath), `.${stem}.aitk-autosize-${token}${extension}`);
   const backup = path.join(path.dirname(image.filePath), `.${stem}.aitk-autosize-backup-${token}${extension}`);
-  const filter = `crop='min(iw,ih)':'min(iw,ih)',scale=${size}:${size}:flags=lanczos,setsar=1`;
-  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', image.filePath, '-map_metadata', '0', '-vf', filter, '-frames:v', '1'];
+  const crop = cropForAspectRatio(image.width, image.height, width, height);
+  const filter = `crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=${width}:${height}:flags=lanczos,setsar=1`;
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-i',
+    image.filePath,
+    '-map_metadata',
+    '0',
+    '-vf',
+    filter,
+    '-frames:v',
+    '1',
+  ];
   if (['.jpg', '.jpeg'].includes(extension.toLowerCase())) args.push('-q:v', '2');
   if (extension.toLowerCase() === '.webp') args.push('-quality', '95');
   args.push(temporary);
@@ -242,24 +251,37 @@ export async function POST(request: Request) {
       );
     }
 
+    const recommendation = recommendCommonDimensions(images);
+    const recommendedCrops = images.map(image =>
+      cropForAspectRatio(image.width, image.height, recommendation.width, recommendation.height),
+    );
     const averageCropPercent =
-      (images.reduce((total, image) => total + image.cropFraction, 0) / images.length) * 100;
-    const worstCropPercent = Math.max(...images.map(image => image.cropFraction)) * 100;
+      (recommendedCrops.reduce((total, crop) => total + crop.removedFraction, 0) / images.length) * 100;
+    const worstCropPercent = Math.max(...recommendedCrops.map(crop => crop.removedFraction)) * 100;
 
     if (action === 'analyze') {
       return NextResponse.json({
         imageCount: images.length,
-        recommendedSize: recommendedSquareSize(images),
+        recommendedWidth: recommendation.width,
+        recommendedHeight: recommendation.height,
+        dominantAspectRatio: recommendation.sourceAspectRatio,
+        matchingAspectCount: recommendation.matchingImages,
         averageCropPercent,
         worstCropPercent,
-        alreadySquareCount: images.filter(image => image.width === image.height).length,
+        matchingOutputCount: recommendedCrops.filter(crop => crop.removedFraction < 0.001).length,
         inspectionFailures: inspectionFailures.slice(0, 20),
       });
     }
 
-    const size = Number(body?.size);
-    if (!Number.isInteger(size) || size < 64 || size > 16384 || size % 8 !== 0) {
-      return NextResponse.json({ error: 'Square size must be an integer from 64 to 16384, divisible by 8' }, { status: 400 });
+    const width = Number(body?.width);
+    const height = Number(body?.height);
+    const invalidDimension = (value: number) =>
+      !Number.isInteger(value) || value < 64 || value > 16384 || value % 8 !== 0;
+    if (invalidDimension(width) || invalidDimension(height)) {
+      return NextResponse.json(
+        { error: 'Width and height must be integers from 64 to 16384, divisible by 8' },
+        { status: 400 },
+      );
     }
 
     let processed = 0;
@@ -267,21 +289,20 @@ export async function POST(request: Request) {
     const processingFailures: string[] = [];
     for (const image of images) {
       try {
-        const result = await replaceWithSquare(image, size);
+        const result = await replaceWithCommonSize(image, width, height);
         invalidatedCacheFiles += result.invalidatedCacheFiles;
         processingFailures.push(...result.cacheFailures.map(failure => `${image.relativePath} cache: ${failure}`));
         processed += 1;
       } catch (error) {
-        processingFailures.push(
-          `${image.relativePath}: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        processingFailures.push(`${image.relativePath}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
 
     return NextResponse.json({
       processed,
       requested: images.length,
-      size,
+      width,
+      height,
       invalidatedCacheFiles,
       failures: [...inspectionFailures, ...processingFailures].slice(0, 50),
     });
