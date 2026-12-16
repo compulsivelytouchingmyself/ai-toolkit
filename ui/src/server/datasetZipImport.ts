@@ -4,6 +4,7 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { randomUUID } from 'crypto';
 import yauzl, { Entry, ZipFile } from 'yauzl';
+import { refreshDatasetMediaStats } from '@/server/datasetMediaStats';
 
 const MAX_ENTRIES = 100_000;
 const MAX_FILE_BYTES = 100 * 1024 ** 3;
@@ -248,6 +249,9 @@ export async function importDatasetZip(zipPath: string, datasetsRoot: string, da
   await fsp.mkdir(stagePath, { recursive: true });
   try {
     await extractInspectedZip(zipPath, stagePath, inspection);
+    await refreshDatasetMediaStats(stagePath).catch(error =>
+      console.error('Failed to cache imported dataset media count:', error),
+    );
     await fsp.rename(stagePath, destination);
   } catch (error) {
     await fsp.rm(stagePath, { recursive: true, force: true });

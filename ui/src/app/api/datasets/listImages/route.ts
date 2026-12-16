@@ -4,6 +4,7 @@ import path from 'path';
 import zlib from 'zlib';
 import { promisify } from 'util';
 import { getDatasetsRoot } from '@/server/settings';
+import { refreshDatasetMediaStats } from '@/server/datasetMediaStats';
 
 const brotliCompress = promisify(zlib.brotliCompress);
 const gzipCompress = promisify(zlib.gzip);
@@ -31,6 +32,9 @@ export async function POST(request: Request) {
 
     // Find all images recursively
     const imageFiles = await findImagesRecursively(datasetFolder);
+    await refreshDatasetMediaStats(datasetFolder).catch(error =>
+      console.error('Failed to cache opened dataset media count:', error),
+    );
 
     // Sort server-side so the client doesn't have to sort large lists
     imageFiles.sort((a, b) => a.localeCompare(b));

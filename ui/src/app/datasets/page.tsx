@@ -20,7 +20,7 @@ type DatasetMediaStats = {
 };
 
 function formatMediaCount(stats?: DatasetMediaStats): string {
-  if (!stats) return 'Counting...';
+  if (!stats) return 'Waiting to scan...';
   const counts: string[] = [];
   if (stats.videos) counts.push(`${stats.videos} video${stats.videos === 1 ? '' : 's'}`);
   if (stats.images) counts.push(`${stats.images} picture${stats.images === 1 ? '' : 's'}`);
@@ -39,14 +39,50 @@ export default function Datasets() {
 
   useEffect(() => {
     let cancelled = false;
-    apiClient
-      .get('/api/datasets/stats')
-      .then(response => {
-        if (!cancelled) setDatasetStats(response.data as Record<string, DatasetMediaStats>);
-      })
-      .catch(error => console.error('Error fetching dataset media counts:', error));
+    const controller = new AbortController();
+
+    const loadAndRefreshStats = async () => {
+      if (!datasets.length) {
+        setDatasetStats({});
+        return;
+      }
+      try {
+        const cached = await apiClient
+          .get('/api/datasets/stats', { signal: controller.signal })
+          .then(response => response.data as Record<string, DatasetMediaStats | null>);
+        if (cancelled) return;
+        setDatasetStats(
+          Object.fromEntries(
+            Object.entries(cached).filter((entry): entry is [string, DatasetMediaStats] => !!entry[1]),
+          ),
+        );
+
+        // Refresh one dataset at a time so a large collection never creates a burst of directory scans.
+        for (const datasetName of datasets) {
+          if (cancelled) return;
+          try {
+            const refreshed = await apiClient
+              .post('/api/datasets/stats', { datasetName }, { signal: controller.signal })
+              .then(response => response.data as DatasetMediaStats);
+            if (cancelled) return;
+            setDatasetStats(current => ({ ...current, [datasetName]: refreshed }));
+          } catch (error: any) {
+            if (!cancelled && error?.code !== 'ERR_CANCELED') {
+              console.error(`Error refreshing media count for ${datasetName}:`, error);
+            }
+          }
+        }
+      } catch (error: any) {
+        if (!cancelled && error?.code !== 'ERR_CANCELED') {
+          console.error('Error fetching cached dataset media counts:', error);
+        }
+      }
+    };
+
+    void loadAndRefreshStats();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [datasets]);
 

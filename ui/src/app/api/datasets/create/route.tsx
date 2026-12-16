@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { getDatasetsRoot } from '@/server/settings';
+import { writeDatasetMediaStats } from '@/server/datasetMediaStats';
 
 export async function POST(request: Request) {
   try {
@@ -16,6 +17,9 @@ export async function POST(request: Request) {
     // if folder doesnt exist, create it
     if (!fs.existsSync(datasetPath)) {
       fs.mkdirSync(datasetPath);
+      await writeDatasetMediaStats(datasetPath, { images: 0, videos: 0 }).catch(error =>
+        console.error('Failed to cache new dataset media count:', error),
+      );
     }
 
     return NextResponse.json({ success: true, name: name });
