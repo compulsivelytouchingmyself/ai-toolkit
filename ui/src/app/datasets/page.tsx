@@ -1,6 +1,6 @@
 'use client';
 
-import { ChangeEvent, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
 import { Modal } from '@/components/Modal';
 import Link from 'next/link';
 import { TextInput } from '@/components/formInputs';
@@ -14,6 +14,19 @@ import { apiClient } from '@/utils/api';
 import { useRouter } from 'next/navigation';
 import { Loader2, Upload } from 'lucide-react';
 
+type DatasetMediaStats = {
+  images: number;
+  videos: number;
+};
+
+function formatMediaCount(stats?: DatasetMediaStats): string {
+  if (!stats) return 'Counting...';
+  const counts: string[] = [];
+  if (stats.videos) counts.push(`${stats.videos} video${stats.videos === 1 ? '' : 's'}`);
+  if (stats.images) counts.push(`${stats.images} picture${stats.images === 1 ? '' : 's'}`);
+  return counts.length ? counts.join(' and ') : 'No media';
+}
+
 export default function Datasets() {
   const router = useRouter();
   const { datasets, status, refreshDatasets } = useDatasetList();
@@ -21,11 +34,26 @@ export default function Datasets() {
   const [isNewDatasetModalOpen, setIsNewDatasetModalOpen] = useState(false);
   const [importingZip, setImportingZip] = useState(false);
   const [importProgress, setImportProgress] = useState<number | null>(null);
+  const [datasetStats, setDatasetStats] = useState<Record<string, DatasetMediaStats>>({});
   const zipInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiClient
+      .get('/api/datasets/stats')
+      .then(response => {
+        if (!cancelled) setDatasetStats(response.data as Record<string, DatasetMediaStats>);
+      })
+      .catch(error => console.error('Error fetching dataset media counts:', error));
+    return () => {
+      cancelled = true;
+    };
+  }, [datasets]);
 
   // Transform datasets array into rows with objects
   const tableRows = datasets.map(dataset => ({
     name: dataset,
+    media: datasetStats[dataset],
     actions: dataset, // Pass full dataset name for actions
   }));
 
@@ -38,6 +66,12 @@ export default function Datasets() {
           {row.name}
         </Link>
       ),
+    },
+    {
+      title: 'Media',
+      key: 'media',
+      className: 'text-right whitespace-nowrap',
+      render: row => <span className="text-sm text-gray-400">{formatMediaCount(row.media)}</span>,
     },
     {
       title: 'Actions',

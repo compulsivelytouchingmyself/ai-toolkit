@@ -35,7 +35,7 @@ export class DatasetZipImportError extends Error {
 
 export function datasetNameFromZip(fileName: string): string {
   const archiveName = path.basename(fileName.trim());
-  const stem = archiveName.replace(/\.zip$/i, '');
+  const stem = archiveName.replace(/\.zip$/i, '').replace(/_dataset$/i, '');
   const name = stem
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
