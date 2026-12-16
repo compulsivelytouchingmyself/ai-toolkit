@@ -244,6 +244,101 @@ class TestDatasetRotation(unittest.TestCase):
             for b in ds_pad.batch_indices:
                 self.assertEqual(len(b), 3)
 
+    def test_balanced_character_batches_exact_groups_and_reserve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            amber_dir = os.path.join(tmpdir, "amber")
+            loren_dir = os.path.join(tmpdir, "loren")
+            create_image_folder(amber_dir, "amber", [(64, 64)] * 26)
+            create_image_folder(loren_dir, "loren", [(64, 64)] * 50)
+
+            raw = [
+                {
+                    "folder_path": amber_dir,
+                    "rotation_group": "amber",
+                    "resolution": 64,
+                    "buckets": True,
+                    "num_workers": 0,
+                    "rotation": {"enabled": True, "trigger_mode": "manual"},
+                },
+                {
+                    "folder_path": loren_dir,
+                    "rotation_group": "loren",
+                    "resolution": 64,
+                    "buckets": True,
+                    "num_workers": 0,
+                    "rotation": {"enabled": True, "trigger_mode": "manual"},
+                },
+            ]
+
+            import io
+            from contextlib import redirect_stdout
+            output = io.StringIO()
+            with redirect_stdout(output):
+                dl = get_dataloader_from_datasets(
+                    raw,
+                    batch_size=99,  # ignored: one local item per logical character
+                    sd=DummySD(),
+                    pool_datasets=False,
+                    balanced_concept_batches=True,
+                    concept_group_size=24,
+                )
+
+            self.assertEqual(dl.effective_batch_size, 2)
+            self.assertEqual(len(dl.rotation_sampler), 24)
+            self.assertEqual(dl.rotation_controller.states["amber"].num_shards, 1)
+            self.assertEqual(dl.rotation_controller.states["loren"].num_shards, 2)
+            self.assertIn("sizes differ substantially", output.getvalue())
+            self.assertIn("active=24, reserve=2", output.getvalue())
+            self.assertIn("active=24, reserve=26", output.getvalue())
+
+            ds_amber, ds_loren = dl.dataset.datasets
+            self.assertEqual(ds_amber.batch_size, 1)
+            self.assertEqual(ds_loren.batch_size, 1)
+            self.assertEqual(ds_amber.rotation_active_unique, 24)
+            self.assertEqual(ds_amber.rotation_buffer_unique, 2)
+            # Loren keeps both complete groups available to its independent rotation.
+            self.assertEqual(ds_loren.rotation_active_unique, 48)
+            self.assertEqual(ds_loren.rotation_buffer_unique, 2)
+
+            batch = next(iter(dl))
+            try:
+                self.assertEqual(len(batch.file_items), 2)
+                self.assertEqual(set(batch.rotation_dataset_ids), {"amber", "loren"})
+                self.assertEqual(tuple(batch.tensor.shape), (2, 3, 64, 64))
+            finally:
+                batch.cleanup()
+
+            small_a = os.path.join(tmpdir, "small_a")
+            small_b = os.path.join(tmpdir, "small_b")
+            create_image_folder(small_a, "small_a", [(64, 64)] * 3)
+            create_image_folder(small_b, "small_b", [(64, 64)] * 3)
+            undersized = [
+                {
+                    "folder_path": small_a,
+                    "rotation_group": "small_a",
+                    "resolution": 64,
+                    "buckets": True,
+                    "num_workers": 0,
+                    "rotation": {"enabled": True},
+                },
+                {
+                    "folder_path": small_b,
+                    "rotation_group": "small_b",
+                    "resolution": 64,
+                    "buckets": True,
+                    "num_workers": 0,
+                    "rotation": {"enabled": True},
+                },
+            ]
+            with self.assertRaisesRegex(ValueError, "at least 4 unique source objects"):
+                get_dataloader_from_datasets(
+                    undersized,
+                    batch_size=2,
+                    sd=DummySD(),
+                    balanced_concept_batches=True,
+                    concept_group_size=4,
+                )
+
     def test_train_config_dataset_rotation_inheritance(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             d1 = os.path.join(tmpdir, "d1_default")
@@ -304,6 +399,121 @@ class TestDatasetRotation(unittest.TestCase):
 
             # 4. Never inherits rotation onto is_reg=True datasets
             self.assertFalse(cfg_reg.rotation.enabled)
+
+    def test_inverse_dop_auto_enables_balanced_rotation_and_character_batch_size(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            amber_dirs = [os.path.join(tmpdir, f"amber_{idx}") for idx in range(3)]
+            loren_dirs = [os.path.join(tmpdir, f"loren_{idx}") for idx in range(3)]
+            for dataset_dir in amber_dirs + loren_dirs:
+                os.makedirs(dataset_dir)
+            config = OrderedDict(
+                name="test_balanced_inverse_dop",
+                device="cpu",
+                training_folder=tmpdir,
+                model=OrderedDict(name_or_path="dummy"),
+                train=OrderedDict(
+                    pool_datasets=False,
+                    batch_size=1,
+                    inverse_dop=True,
+                    inverse_dop_teacher_source="base",
+                    inverse_dop_balanced_batches=True,
+                    inverse_dop_group_size=24,
+                ),
+                datasets=(
+                    [OrderedDict(folder_path=path, buckets=True, trigger_word="amber") for path in amber_dirs]
+                    + [OrderedDict(folder_path=path, buckets=True, trigger_word="loren") for path in loren_dirs]
+                ),
+            )
+            job = SimpleNamespace(
+                name="test_balanced_inverse_dop",
+                meta=OrderedDict(),
+                raw_config=dict(config),
+                training_folder=tmpdir,
+                log_dir=None,
+                training_seed=42,
+            )
+
+            proc = BaseSDTrainProcess(0, job, config)
+            self.assertEqual(proc.train_config.batch_size, 2)
+            self.assertEqual(
+                [ds.rotation_dataset_id for ds in proc.datasets],
+                [f"dataset_{idx}" for idx in range(6)],
+            )
+            self.assertEqual(
+                [ds.concept_group_id for ds in proc.datasets],
+                ["amber", "amber", "amber", "loren", "loren", "loren"],
+            )
+            self.assertTrue(all(ds.rotation.enabled for ds in proc.datasets))
+
+            six_token_config = OrderedDict(config)
+            six_token_config["datasets"] = [
+                OrderedDict(folder_path=path, buckets=True, trigger_word=f"subject_{idx}")
+                for idx, path in enumerate(amber_dirs + loren_dirs)
+            ]
+            six_token_job = SimpleNamespace(
+                name="test_six_subject_inverse_dop",
+                meta=OrderedDict(),
+                raw_config=dict(six_token_config),
+                training_folder=tmpdir,
+                log_dir=None,
+                training_seed=42,
+            )
+            six_token_proc = BaseSDTrainProcess(0, six_token_job, six_token_config)
+            self.assertEqual(six_token_proc.train_config.batch_size, 6)
+            self.assertEqual(
+                [ds.concept_group_id for ds in six_token_proc.datasets],
+                [f"subject_{idx}" for idx in range(6)],
+            )
+
+    def test_matching_tokens_keep_physical_sources_independently_rotatable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw = []
+            for subject in ("amber", "loren"):
+                for source_idx in range(3):
+                    source_id = f"{subject}_{source_idx}"
+                    source_dir = os.path.join(tmpdir, source_id)
+                    create_image_folder(source_dir, source_id, [(64, 64)] * 4)
+                    raw.append({
+                        "folder_path": source_dir,
+                        "rotation_group": source_id,
+                        "rotation_label": source_id,
+                        "concept_group_id": subject,
+                        "resolution": 64,
+                        "buckets": True,
+                        "num_workers": 0,
+                        "rotation": {"enabled": True, "trigger_mode": "manual"},
+                    })
+
+            dl = get_dataloader_from_datasets(
+                raw,
+                batch_size=6,
+                sd=DummySD(),
+                balanced_concept_batches=True,
+                concept_group_size=4,
+            )
+            controller = dl.rotation_controller
+            self.assertEqual(dl.effective_batch_size, 2)
+            self.assertEqual(set(controller.states), {"amber", "loren"})
+            self.assertEqual(controller.states["amber"].num_shards, 3)
+            self.assertEqual(controller.states["loren"].num_shards, 3)
+            self.assertEqual(controller.states["amber"].active_source()[0], "amber_0")
+            self.assertEqual(controller.states["loren"].active_source()[0], "loren_0")
+
+            first = next(iter(dl))
+            try:
+                self.assertEqual(set(first.rotation_dataset_ids), {"amber_0", "loren_0"})
+            finally:
+                first.cleanup()
+
+            events = controller.rotate("amber", step=1)
+            self.assertEqual(events[0]["old_source_id"], "amber_0")
+            self.assertEqual(events[0]["new_source_id"], "amber_1")
+            self.assertEqual(controller.states["amber"].to_ui_dict()["active_source_label"], "amber_1")
+            second = next(iter(dl))
+            try:
+                self.assertEqual(set(second.rotation_dataset_ids), {"amber_1", "loren_0"})
+            finally:
+                second.cleanup()
 
     def test_persistent_workers_independent_rotation_and_stale_drop(self):
         with tempfile.TemporaryDirectory() as tmpdir:

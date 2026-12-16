@@ -243,20 +243,33 @@ def partition_file_list_to_shards(
     sorted_paths = sorted(unique_ar.keys())
     num_unique = len(sorted_paths)
 
+    exact_shard_size = bool(
+        getattr(rotation_config, 'exact_shard_size', False)
+        and rotation_config.shard_size is not None
+    )
     if rotation_config.num_shards is not None:
         num_shards = max(1, min(int(rotation_config.num_shards), num_unique))
     elif rotation_config.shard_size is not None:
-        num_shards = max(1, math.ceil(num_unique / int(rotation_config.shard_size)))
+        shard_size = max(1, int(rotation_config.shard_size))
+        if exact_shard_size and num_unique >= shard_size:
+            num_shards = max(1, num_unique // shard_size)
+        else:
+            num_shards = max(1, math.ceil(num_unique / shard_size))
     else:
         num_shards = 1
 
-    if num_shards <= 1:
+    if num_shards <= 1 and not (exact_shard_size and num_unique > int(rotation_config.shard_size)):
         return 1, [0] * total_positions
 
     rng = random.Random(int(rotation_config.shard_seed))
     strategy = rotation_config.shard_strategy
 
     path_to_shard: Dict[str, int] = {}
+    active_capacity = (
+        num_shards * int(rotation_config.shard_size)
+        if exact_shard_size and num_unique >= int(rotation_config.shard_size)
+        else num_unique
+    )
     if strategy == 'bucket_stratified':
         ar_groups: Dict[float, List[str]] = {}
         for p in sorted_paths:
@@ -266,21 +279,23 @@ def partition_file_list_to_shards(
             group = list(ar_groups[ar_key])
             rng.shuffle(group)
             for p in group:
-                path_to_shard[p] = deal_idx % num_shards
+                path_to_shard[p] = deal_idx % num_shards if deal_idx < active_capacity else -1
                 deal_idx += 1
     elif strategy == 'random':
         shuffled = list(sorted_paths)
         rng.shuffle(shuffled)
         for idx, p in enumerate(shuffled):
-            path_to_shard[p] = idx % num_shards
+            path_to_shard[p] = idx % num_shards if idx < active_capacity else -1
     elif strategy == 'sequential':
-        q, r = divmod(num_unique, num_shards)
+        q, r = divmod(active_capacity, num_shards)
         cursor = 0
         for sid in range(num_shards):
             size = q + (1 if sid < r else 0)
             for p in sorted_paths[cursor:cursor + size]:
                 path_to_shard[p] = sid
             cursor += size
+        for p in sorted_paths[cursor:]:
+            path_to_shard[p] = -1
     else:
         raise ValueError(f"Unknown shard_strategy: {strategy}")
 
@@ -338,7 +353,10 @@ def build_sharded_batch_indices(
         actual_num_shards = 1
         shard_batch_ranges = {0: (0, 0)}
 
-    remapped_pos_to_shard = [old_to_new.get(sid, 0) for sid in pos_to_shard]
+    remapped_pos_to_shard = [
+        -1 if sid < 0 else old_to_new.get(sid, 0)
+        for sid in pos_to_shard
+    ]
 
     if padded_warnings:
         label = dataset_label or "dataset"
@@ -364,6 +382,7 @@ class DatasetRotationState:
         label: str,
         num_shards: int,
         config: DatasetRotationConfig,
+        source_shards: Optional[List[Tuple[str, str, int]]] = None,
     ):
         self.dataset_id: str = dataset_id
         self.label: str = label
@@ -377,6 +396,7 @@ class DatasetRotationState:
         self.sampling_weight: float = float(config.sampling_weight)
         self.rotation_order: str = str(config.rotation_order)
         self.strict_stale_drop: bool = bool(config.strict_stale_drop)
+        self.source_shards: List[Tuple[str, str, int]] = list(source_shards or [])
 
         self._max_history: int = max(
             int(config.window_size) + int(config.compare_window_size),
@@ -409,6 +429,18 @@ class DatasetRotationState:
         self.last_slope: Optional[float] = None
         self.last_cv: Optional[float] = None
         self._updated_since_eval: bool = False
+
+    def active_source(self) -> Tuple[str, str, int]:
+        if self.source_shards:
+            return self.source_shards[self.active_shard % len(self.source_shards)]
+        return (self.dataset_id, self.label, self.active_shard)
+
+    def matches_active_source(self, source_id: str, local_shard: Optional[int]) -> bool:
+        active_source_id, _, active_local_shard = self.active_source()
+        return (
+            source_id == active_source_id
+            and (local_shard is None or int(local_shard) == int(active_local_shard))
+        )
 
     def _clear_shard_local_stats(self) -> None:
         self.steps_in_shard = 0
@@ -620,6 +652,7 @@ class DatasetRotationState:
         return (self.active_shard + 1) % self.num_shards
 
     def to_ui_dict(self) -> dict:
+        active_source_id, active_source_label, active_source_shard = self.active_source()
         payload = {
             'dataset_id': self.dataset_id,
             'label': self.label,
@@ -629,6 +662,13 @@ class DatasetRotationState:
             'switch_count': self.switch_count,
             'sampling_weight': self.sampling_weight,
             'trigger_mode': self.config.trigger_mode,
+            'active_source_id': active_source_id,
+            'active_source_label': active_source_label,
+            'active_source_shard': active_source_shard,
+            'sources': [
+                {'source_id': source_id, 'label': label, 'local_shard': local_shard}
+                for source_id, label, local_shard in self.source_shards
+            ],
         }
         if self.last_rolling_loss is not None:
             payload['rolling_loss'] = round(float(self.last_rolling_loss), 6)
@@ -665,6 +705,7 @@ class DatasetRotationState:
             'last_rolling_loss': self.last_rolling_loss,
             'last_slope': self.last_slope,
             'last_cv': self.last_cv,
+            'source_shards': [list(source) for source in self.source_shards],
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -736,6 +777,10 @@ class DatasetRotationController:
         seed: int = 42,
     ):
         self.states: Dict[str, DatasetRotationState] = states
+        self.source_to_dataset: Dict[str, str] = {}
+        for dataset_id, state in states.items():
+            for source_id, _, _ in state.source_shards:
+                self.source_to_dataset[source_id] = dataset_id
         self._rng = random.Random(seed)
         self.sampler: Optional['RotationAwareSampler'] = None
         self._on_rotate_callbacks: List[Callable[[dict], None]] = []
@@ -751,6 +796,7 @@ class DatasetRotationController:
         return list(self.states.keys())
 
     def get_weight(self, dataset_id: Optional[str]) -> float:
+        dataset_id = self.source_to_dataset.get(dataset_id, dataset_id)
         if dataset_id is not None and dataset_id in self.states:
             return self.states[dataset_id].sampling_weight
         return 1.0
@@ -810,8 +856,10 @@ class DatasetRotationController:
                 )
                 continue
             old_shard = state.active_shard
+            old_source_id, old_source_label, old_source_shard = state.active_source()
             new_shard = state.choose_next_shard(self._rng)
             state.active_shard = new_shard
+            new_source_id, new_source_label, new_source_shard = state.active_source()
             state.reset_shard_stats(step)
             if self.sampler is not None:
                 self.sampler.invalidate_dataset(dataset_id)
@@ -824,6 +872,12 @@ class DatasetRotationController:
                 'step': int(step),
                 'reason': reason,
                 'switch_count': state.switch_count,
+                'old_source_id': old_source_id,
+                'old_source_label': old_source_label,
+                'old_source_shard': old_source_shard,
+                'new_source_id': new_source_id,
+                'new_source_label': new_source_label,
+                'new_source_shard': new_source_shard,
             }
             events.append(event)
             for cb in self._on_rotate_callbacks:
@@ -839,12 +893,10 @@ class DatasetRotationController:
             shard_id = getattr(fi, 'shard_id', None)
             if dataset_id is None or shard_id is None:
                 continue
-            state = self.states.get(dataset_id)
+            state = self.states.get(self.source_to_dataset.get(dataset_id, dataset_id))
             if state is None:
                 continue
-            sub_shards = getattr(fi, 'num_rotation_shards', None) or state.num_shards
-            expected = state.active_shard % max(1, int(sub_shards))
-            if int(shard_id) != expected:
+            if not state.matches_active_source(dataset_id, shard_id):
                 return True
         return False
 
@@ -857,12 +909,10 @@ class DatasetRotationController:
             shard_id = getattr(fi, 'shard_id', None)
             if dataset_id is None or shard_id is None:
                 continue
-            state = self.states.get(dataset_id)
+            state = self.states.get(self.source_to_dataset.get(dataset_id, dataset_id))
             if state is None or not state.strict_stale_drop:
                 continue
-            sub_shards = getattr(fi, 'num_rotation_shards', None) or state.num_shards
-            expected = state.active_shard % max(1, int(sub_shards))
-            if int(shard_id) != expected:
+            if not state.matches_active_source(dataset_id, shard_id):
                 return True
         return False
 
@@ -877,19 +927,17 @@ class DatasetRotationController:
             grouped: Dict[str, List[Tuple[float, Optional[float]]]] = {}
             for rec in loss_records:
                 dataset_id = rec.get('dataset_id')
-                state = self.states.get(dataset_id) if dataset_id is not None else None
+                group_id = self.source_to_dataset.get(dataset_id, dataset_id)
+                state = self.states.get(group_id) if group_id is not None else None
                 if state is None:
                     continue
                 shard_id = rec.get('shard_id')
-                if shard_id is not None:
-                    sub_shards = rec.get('num_rotation_shards') or state.num_shards
-                    expected = state.active_shard % max(1, int(sub_shards))
-                    if int(shard_id) != expected:
-                        continue
+                if not state.matches_active_source(dataset_id, shard_id):
+                    continue
                 raw_loss = rec.get('raw_loss')
                 if raw_loss is None or not math.isfinite(float(raw_loss)):
                     continue
-                grouped.setdefault(dataset_id, []).append(
+                grouped.setdefault(group_id, []).append(
                     (float(raw_loss), rec.get('timestep_norm'))
                 )
             for dataset_id, samples in grouped.items():
@@ -907,8 +955,9 @@ class DatasetRotationController:
                 if getattr(fi, 'is_reg', False):
                     continue
                 dataset_id = getattr(fi, 'rotation_dataset_id', None)
-                if dataset_id is not None and dataset_id in self.states:
-                    seen_datasets.add(dataset_id)
+                group_id = self.source_to_dataset.get(dataset_id, dataset_id)
+                if group_id is not None and group_id in self.states:
+                    seen_datasets.add(group_id)
         for dataset_id in seen_datasets:
             if dataset_id not in recorded_from_loss:
                 state = self.states[dataset_id]
@@ -1102,35 +1151,299 @@ class RotationAwareSampler(Sampler[int]):
             yield self._draw_index_for_sub(sub_idx)
 
 
+class BalancedConceptBatchSampler(Sampler[List[int]]):
+    """Yield one geometry-compatible dataset batch from every logical concept.
+
+    AiToolkitDataset still owns image loading, caching, and bucket membership. This
+    sampler only hijacks the final index handoff: every yielded list contains one
+    global ConcatDataset index per semantic concept_group_id. Physical
+    rotation_dataset_id values remain separate source buckets beneath each concept.
+    Local dataset batch size is
+    required to be one, so the normal collator receives one FileItemDTO per concept.
+    """
+
+    def __init__(
+        self,
+        datasets: List['AiToolkitDataset'],
+        concat_dataset: ConcatDataset,
+        controller: DatasetRotationController,
+        seed: int = 42,
+    ):
+        self.controller = controller
+        self._rng = random.Random(seed)
+        self._decks: Dict[Tuple[str, str, Tuple[int, ...]], List[int]] = {}
+        self.groups: Dict[str, List[dict]] = {}
+
+        cumulative_sizes = concat_dataset.cumulative_sizes
+        for sub_idx, ds in enumerate(datasets):
+            source_id = ds.dataset_config.rotation_dataset_id
+            dataset_id = (
+                ds.dataset_config.concept_group_id
+                or ds.dataset_config.concept_token
+                or source_id
+            )
+            if not dataset_id or dataset_id not in controller.states:
+                continue
+            if int(getattr(ds, 'batch_size', 1)) != 1:
+                raise ValueError(
+                    "Balanced concept batching requires each source dataset batch_size=1; "
+                    f"'{dataset_id}' has batch_size={ds.batch_size}"
+                )
+            offset = 0 if sub_idx == 0 else int(cumulative_sizes[sub_idx - 1])
+            length = len(ds)
+            bucket_keys = list(getattr(ds, 'batch_bucket_keys', []) or [])
+            shard_ids = list(getattr(ds, 'batch_shard_ids', []) or [])
+            if len(bucket_keys) != length or len(shard_ids) != length:
+                raise ValueError(
+                    f"Balanced concept batching could not resolve bucket/shard metadata for '{dataset_id}'"
+                )
+            self.groups.setdefault(dataset_id, []).append({
+                'sub_idx': sub_idx,
+                'source_id': source_id,
+                'offset': offset,
+                'length': length,
+                'bucket_keys': bucket_keys,
+                'shard_ids': shard_ids,
+                'num_shards': max(1, int(getattr(ds, 'num_rotation_shards', 1))),
+            })
+
+        self.group_ids = list(self.groups.keys())
+        if len(self.group_ids) < 2:
+            raise ValueError("Balanced concept batching requires at least two logical concept groups")
+        self.controller.attach_sampler(self)
+
+    def invalidate_dataset(self, dataset_id: str) -> None:
+        for key in [key for key in self._decks if key[0] == dataset_id]:
+            self._decks.pop(key, None)
+
+    def _eligible(self) -> Dict[str, Dict[str, List[int]]]:
+        eligible: Dict[str, Dict[str, List[int]]] = {}
+        for dataset_id in self.group_ids:
+            state = self.controller.states[dataset_id]
+            active_source_id, _, active_local_shard = state.active_source()
+            by_bucket: Dict[str, List[int]] = {}
+            for sub in self.groups[dataset_id]:
+                if sub['source_id'] != active_source_id:
+                    continue
+                shard_id = active_local_shard % sub['num_shards']
+                for local_idx, (item_shard, bucket_key) in enumerate(
+                    zip(sub['shard_ids'], sub['bucket_keys'])
+                ):
+                    if int(item_shard) == shard_id:
+                        by_bucket.setdefault(bucket_key, []).append(sub['offset'] + local_idx)
+            eligible[dataset_id] = by_bucket
+        return eligible
+
+    def _common_bucket_counts(
+        self,
+        eligible: Dict[str, Dict[str, List[int]]],
+    ) -> Dict[str, int]:
+        common = set(eligible[self.group_ids[0]].keys())
+        for dataset_id in self.group_ids[1:]:
+            common.intersection_update(eligible[dataset_id].keys())
+        return {
+            bucket_key: min(len(eligible[dataset_id][bucket_key]) for dataset_id in self.group_ids)
+            for bucket_key in common
+            if all(eligible[dataset_id][bucket_key] for dataset_id in self.group_ids)
+        }
+
+    def _shard_signature(self, dataset_id: str) -> Tuple[int, ...]:
+        state = self.controller.states[dataset_id]
+        return (state.active_shard,)
+
+    def _draw(
+        self,
+        dataset_id: str,
+        bucket_key: str,
+        candidates: List[int],
+    ) -> int:
+        deck_key = (dataset_id, bucket_key, self._shard_signature(dataset_id))
+        deck = self._decks.get(deck_key)
+        if not deck:
+            deck = list(candidates)
+            self._rng.shuffle(deck)
+            self._decks[deck_key] = deck
+        return deck.pop()
+
+    def __len__(self) -> int:
+        return sum(self._common_bucket_counts(self._eligible()).values())
+
+    def __iter__(self):
+        eligible = self._eligible()
+        counts = self._common_bucket_counts(eligible)
+        if not counts:
+            raise ValueError(
+                "Balanced concept batching found no common resolution/aspect bucket across "
+                f"{self.group_ids}. Use the same configured resolution and similar aspect-ratio coverage "
+                "for every character dataset."
+            )
+
+        schedule = [
+            bucket_key
+            for bucket_key, count in counts.items()
+            for _ in range(count)
+        ]
+        self._rng.shuffle(schedule)
+        for requested_bucket in schedule:
+            current = self._eligible()
+            current_counts = self._common_bucket_counts(current)
+            if not current_counts:
+                raise ValueError(
+                    "Balanced concept batching lost all common buckets after a dataset rotation. "
+                    "Use matching resolutions/aspect-ratio coverage across character datasets."
+                )
+            bucket_key = requested_bucket if requested_bucket in current_counts else self._rng.choice(list(current_counts))
+            yield [
+                self._draw(dataset_id, bucket_key, current[dataset_id][bucket_key])
+                for dataset_id in self.group_ids
+            ]
+
+
 def build_rotation_controller_and_sampler(
     datasets: List['AiToolkitDataset'],
     concat_dataset: ConcatDataset,
     seed: int = 42,
-) -> Tuple[DatasetRotationController, RotationAwareSampler]:
+    balanced_concept_batches: bool = False,
+    concept_group_size: int = 24,
+) -> Tuple[DatasetRotationController, Sampler]:
     states: Dict[str, DatasetRotationState] = {}
-    for ds in datasets:
-        cfg = ds.dataset_config
-        rot_cfg = getattr(cfg, 'rotation', None)
-        if rot_cfg is None or not rot_cfg.enabled:
-            continue
-        dataset_id = cfg.rotation_dataset_id or f"dataset_{len(states)}"
-        label = cfg.rotation_label or dataset_id
-        num_shards = max(1, int(getattr(ds, 'num_rotation_shards', 1)))
-        if dataset_id not in states:
-            states[dataset_id] = DatasetRotationState(
-                dataset_id=dataset_id,
-                label=label,
-                num_shards=num_shards,
-                config=rot_cfg,
+    if balanced_concept_batches:
+        # One controller state per semantic subject. Every physical folder stays a
+        # distinct source and contributes its local 24-object shards to that
+        # subject's virtual rotation sequence.
+        grouped_sources: Dict[str, Dict[str, dict]] = {}
+        group_configs: Dict[str, DatasetRotationConfig] = {}
+        for ds in datasets:
+            cfg = ds.dataset_config
+            rot_cfg = getattr(cfg, 'rotation', None)
+            if rot_cfg is None or not rot_cfg.enabled:
+                continue
+            source_id = cfg.rotation_dataset_id or f"dataset_{len(grouped_sources)}"
+            group_id = cfg.concept_group_id or cfg.concept_token or source_id
+            group_configs.setdefault(group_id, rot_cfg)
+            sources = grouped_sources.setdefault(group_id, {})
+            source = sources.setdefault(source_id, {
+                'label': cfg.rotation_label or source_id,
+                'num_shards': 1,
+            })
+            source['num_shards'] = max(
+                source['num_shards'],
+                max(1, int(getattr(ds, 'num_rotation_shards', 1))),
             )
-        else:
-            states[dataset_id].num_shards = max(states[dataset_id].num_shards, num_shards)
+
+        for group_id, sources in grouped_sources.items():
+            source_shards = [
+                (source_id, source['label'], local_shard)
+                for source_id, source in sources.items()
+                for local_shard in range(source['num_shards'])
+            ]
+            states[group_id] = DatasetRotationState(
+                dataset_id=group_id,
+                label=group_id,
+                num_shards=len(source_shards),
+                config=group_configs[group_id],
+                source_shards=source_shards,
+            )
+    else:
+        for ds in datasets:
+            cfg = ds.dataset_config
+            rot_cfg = getattr(cfg, 'rotation', None)
+            if rot_cfg is None or not rot_cfg.enabled:
+                continue
+            dataset_id = cfg.rotation_dataset_id or f"dataset_{len(states)}"
+            label = cfg.rotation_label or dataset_id
+            num_shards = max(1, int(getattr(ds, 'num_rotation_shards', 1)))
+            if dataset_id not in states:
+                states[dataset_id] = DatasetRotationState(
+                    dataset_id=dataset_id,
+                    label=label,
+                    num_shards=num_shards,
+                    config=rot_cfg,
+                )
+            else:
+                states[dataset_id].num_shards = max(states[dataset_id].num_shards, num_shards)
+
+    if balanced_concept_batches and len(states) >= 2:
+
+        totals: Dict[str, set] = {dataset_id: set() for dataset_id in states}
+        active: Dict[str, set] = {dataset_id: set() for dataset_id in states}
+        resolutions: Dict[str, set] = {dataset_id: set() for dataset_id in states}
+        for ds in datasets:
+            source_id = ds.dataset_config.rotation_dataset_id
+            dataset_id = (
+                ds.dataset_config.concept_group_id
+                or ds.dataset_config.concept_token
+                or source_id
+            )
+            if dataset_id not in states:
+                continue
+            resolutions[dataset_id].add(int(ds.dataset_config.resolution))
+            for pos, shard_id in enumerate(getattr(ds, 'pos_to_shard', []) or []):
+                rid = ds.file_list.get_rid(pos)
+                path = ds.file_list.path(rid)
+                totals[dataset_id].add(path)
+                if states[dataset_id].matches_active_source(source_id, shard_id):
+                    active[dataset_id].add(path)
+
+        total_counts = {dataset_id: len(paths) for dataset_id, paths in totals.items()}
+        active_counts = {dataset_id: len(paths) for dataset_id, paths in active.items()}
+        reserve_counts = {
+            dataset_id: len(totals[dataset_id] - active[dataset_id])
+            for dataset_id in states
+        }
+        undersized = {
+            dataset_id: count
+            for dataset_id, count in total_counts.items()
+            if count < max(1, int(concept_group_size))
+        }
+        if undersized:
+            raise ValueError(
+                "Balanced character batching requires at least "
+                f"{int(concept_group_size)} unique source objects per character; found "
+                + ", ".join(f"{dataset_id}={count}" for dataset_id, count in undersized.items())
+                + ". Add source images or lower Objects Per Rotation Group."
+            )
+        min_total = min(total_counts.values()) if total_counts else 0
+        max_total = max(total_counts.values()) if total_counts else 0
+        if min_total > 0 and (
+            (max_total - min_total) >= max(1, int(concept_group_size))
+            or max_total / min_total >= 1.25
+        ):
+            print_acc(
+                "[BalancedConceptBatch] WARNING: character dataset sizes differ substantially: "
+                + ", ".join(f"{k}={v}" for k, v in total_counts.items())
+                + ". Equal-size datasets are strongly recommended; excess objects are held in reserve."
+            )
+        if len({tuple(sorted(v)) for v in resolutions.values()}) > 1:
+            print_acc(
+                "[BalancedConceptBatch] WARNING: configured resolutions differ: "
+                + ", ".join(f"{k}={sorted(v)}" for k, v in resolutions.items())
+                + ". Use the same resolution for every character whenever possible."
+            )
+        print_acc(
+            f"[BalancedConceptBatch] batch_size={len(states)} (one item per character), "
+            f"group_size={int(concept_group_size)}; "
+            + ", ".join(
+                f"{dataset_id}: sources={len({source_id for source_id, _, _ in states[dataset_id].source_shards})}, "
+                f"rotation_groups={states[dataset_id].num_shards}, active={active_counts[dataset_id]}, "
+                f"reserve={reserve_counts[dataset_id]}"
+                for dataset_id in states
+            )
+        )
 
     controller = DatasetRotationController(states=states, seed=seed)
-    sampler = RotationAwareSampler(
-        datasets=datasets,
-        concat_dataset=concat_dataset,
-        controller=controller,
-        seed=seed,
-    )
+    if balanced_concept_batches and len(states) >= 2:
+        sampler = BalancedConceptBatchSampler(
+            datasets=datasets,
+            concat_dataset=concat_dataset,
+            controller=controller,
+            seed=seed,
+        )
+    else:
+        sampler = RotationAwareSampler(
+            datasets=datasets,
+            concat_dataset=concat_dataset,
+            controller=controller,
+            seed=seed,
+        )
     return controller, sampler

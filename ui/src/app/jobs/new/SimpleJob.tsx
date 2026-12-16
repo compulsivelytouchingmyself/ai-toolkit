@@ -1145,11 +1145,32 @@ export default function SimpleJob({
                   const hasLoraPreserveWarning =
                     Boolean(trainCfg.inverse_dop_preserve_negative) && invTeacher === 'lora';
                   const hasNoPeersWarning = !resolvedConceptPeers.some(p => p.peers.length > 0);
+                  const balancedBatches = trainCfg.inverse_dop_balanced_batches !== false;
+                  const nonRegDatasets = jobConfig.config.process[0].datasets.filter(ds => !ds.is_reg);
+                  const globalTrigger = jobConfig.config.process[0].trigger_word?.trim() || '';
+                  const logicalConceptIds = new Set(
+                    nonRegDatasets.map((ds, idx) =>
+                      (
+                        ds.trigger_word ||
+                        ds.default_caption ||
+                        globalTrigger ||
+                        ds.rotation_dataset_id ||
+                        ds.rotation_group ||
+                        ds.name ||
+                        `dataset_${idx}`
+                      ).trim(),
+                    ),
+                  );
+                  const resolutionSignatures = new Set(
+                    nonRegDatasets.map(ds => JSON.stringify([...(ds.resolution || [])].sort((a, b) => a - b))),
+                  );
+                  const hasResolutionMismatch = balancedBatches && resolutionSignatures.size > 1;
                   const hasAnyWarning =
                     hasTrainTextEncoderWarning ||
                     hasMissingEmaWarning ||
                     hasLoraPreserveWarning ||
-                    hasNoPeersWarning;
+                    hasNoPeersWarning ||
+                    hasResolutionMismatch;
                   const invDoc = getDoc('train.inverse_dop');
 
                   return (
@@ -1217,6 +1238,24 @@ export default function SimpleJob({
                               </span>
                             </div>
                           )}
+                          {hasResolutionMismatch && (
+                            <div className="flex items-center gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                              <span>
+                                Character datasets use different configured resolutions. Balanced batches work best
+                                when every character uses the same resolution and similar aspect-ratio coverage.
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {balancedBatches && (
+                        <div className="rounded-lg border border-blue-500/30 bg-blue-950/20 p-3 text-xs text-blue-100">
+                          Effective training batch size will be <strong>{logicalConceptIds.size}</strong>: one item from
+                          each logical character per batch. Each character contributes complete groups of{' '}
+                          <strong>{trainCfg.inverse_dop_group_size ?? 24}</strong> source objects; unmatched extras stay
+                          in the runtime reserve buffer. Equal-size character datasets are strongly recommended.
                         </div>
                       )}
 
@@ -1401,7 +1440,28 @@ export default function SimpleJob({
                         <div>
                           <FormGroup label="Peers &amp; Retention">
                             <Checkbox
+                              label="One Item Per Character / Batch"
+                              checked={balancedBatches}
+                              onChange={value =>
+                                setJobConfig(value, 'config.process[0].train.inverse_dop_balanced_batches')
+                              }
+                            />
+                            {balancedBatches && (
+                              <NumberInput
+                                label="Objects Per Rotation Group"
+                                className="pt-2"
+                                value={trainCfg.inverse_dop_group_size ?? 24}
+                                onChange={value => {
+                                  if (value != null) {
+                                    setJobConfig(value, 'config.process[0].train.inverse_dop_group_size');
+                                  }
+                                }}
+                                min={1}
+                              />
+                            )}
+                            <Checkbox
                               label="Auto-Discover Peers"
+                              className="pt-2"
                               checked={trainCfg.inverse_dop_auto_peers ?? true}
                               onChange={value => setJobConfig(value, 'config.process[0].train.inverse_dop_auto_peers')}
                             />
@@ -2066,7 +2126,7 @@ export default function SimpleJob({
                                         setJobConfig(undefined, `config.process[0].datasets[${i}].shard_size`);
                                       } else {
                                         setJobConfig(
-                                          rot.shard_size ?? 16,
+                                          rot.shard_size ?? 24,
                                           `config.process[0].datasets[${i}].rotation.shard_size`,
                                         );
                                         setJobConfig(null, `config.process[0].datasets[${i}].rotation.num_shards`);
@@ -2096,7 +2156,7 @@ export default function SimpleJob({
                                     <NumberInput
                                       label="Shard Size"
                                       className="pt-2"
-                                      value={rot.shard_size ?? 16}
+                                      value={rot.shard_size ?? 24}
                                       onChange={value => {
                                         if (value != null) {
                                           setJobConfig(value, `config.process[0].datasets[${i}].rotation.shard_size`);

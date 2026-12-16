@@ -176,6 +176,7 @@ export interface DatasetConfig {
   trigger_word?: string | null;
   diff_output_preservation_class?: string;
   inverse_dop_tokens?: string[] | null;
+  concept_group_id?: string;
   rotation_dataset_id?: string;
   rotation_label?: string;
   rotation_group?: string;
@@ -243,6 +244,8 @@ export interface TrainConfig {
   inverse_dop_preserve_negative?: boolean;
   inverse_dop_preserve_multiplier?: number;
   inverse_dop_preserve_prob?: number;
+  inverse_dop_balanced_batches?: boolean;
+  inverse_dop_group_size?: number;
   switch_boundary_every: number;
   loss_type: 'mse' | 'mae' | 'wavelet' | 'stepped';
   do_differential_guidance?: boolean;

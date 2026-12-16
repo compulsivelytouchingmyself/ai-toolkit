@@ -242,13 +242,18 @@ class BucketsMixin:
         self.buckets: Dict[str, Bucket] = {}
         self.batch_indices: List[List[int]] = []
         self.batch_shard_ids: List[int] = []
+        self.batch_bucket_keys: List[str] = []
         self.shard_batch_ranges: Dict[int, tuple] = {}
         self.pos_to_shard: List[int] = []
         self.num_rotation_shards: int = 1
+        self.rotation_total_unique: int = 0
+        self.rotation_active_unique: int = 0
+        self.rotation_buffer_unique: int = 0
 
     def build_batch_indices(self: 'AiToolkitDataset'):
         self.batch_indices = []
         self.batch_shard_ids = []
+        self.batch_bucket_keys = []
         self.shard_batch_ranges = {}
         self.pos_to_shard = []
         self.num_rotation_shards = 1
@@ -272,6 +277,25 @@ class BucketsMixin:
                 num_shards,
                 dataset_label=label,
             )
+            pos_bucket_keys = {}
+            for bucket_key, bucket in self.buckets.items():
+                for pos in bucket.file_list_idx:
+                    pos_bucket_keys[pos] = bucket_key
+            self.batch_bucket_keys = [
+                pos_bucket_keys.get(batch[0], '') if batch else ''
+                for batch in self.batch_indices
+            ]
+            all_paths = set()
+            active_paths = set()
+            for pos, shard_id in enumerate(self.pos_to_shard):
+                rid = self.file_list.get_rid(pos)
+                path = self.file_list.path(rid)
+                all_paths.add(path)
+                if shard_id >= 0:
+                    active_paths.add(path)
+            self.rotation_total_unique = len(all_paths)
+            self.rotation_active_unique = len(active_paths)
+            self.rotation_buffer_unique = len(all_paths - active_paths)
             return
 
         for key, bucket in self.buckets.items():
@@ -283,6 +307,7 @@ class BucketsMixin:
                 batch = batches[-1]
                 batches[-1] = batch + [batch[i % len(batch)] for i in range(batch_size - len(batch))]
             self.batch_indices.extend(batches)
+            self.batch_bucket_keys.extend([key] * len(batches))
 
     def shuffle_buckets(self: 'AiToolkitDataset'):
         for key, bucket in self.buckets.items():

@@ -289,6 +289,48 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.snr_gos: Union[LearnableSNRGamma, None] = None
         self.ema: ExponentialMovingAverage = None
         
+        if (
+            self.train_config.inverse_dop
+            and self.train_config.inverse_dop_balanced_batches
+        ):
+            concept_ids = []
+            concept_source_counts = {}
+            for idx, dataset in enumerate(self.dataset_configs):
+                if dataset.is_reg:
+                    continue
+                # A physical dataset folder is only a source for a character. Multiple
+                # micro-datasets carrying the same special token are one logical DOP
+                # concept and must occupy one optimizer-batch slot together.
+                concept_id = dataset.concept_token or dataset.rotation_dataset_id or f"dataset_{idx}"
+                dataset.concept_group_id = concept_id
+                source_id = dataset.rotation_dataset_id or f"dataset_{idx}"
+                dataset.rotation_dataset_id = source_id
+                concept_source_counts.setdefault(concept_id, set()).add(source_id)
+                if concept_id not in concept_ids:
+                    concept_ids.append(concept_id)
+            if len(concept_ids) >= 2:
+                previous_batch_size = self.train_config.batch_size
+                self.train_config.batch_size = len(concept_ids)
+                enabled_rotation = []
+                for dataset in self.dataset_configs:
+                    if dataset.is_reg:
+                        continue
+                    if not dataset.rotation.enabled:
+                        dataset.rotation.enabled = True
+                        enabled_rotation.append(dataset.rotation_dataset_id)
+                print_acc(
+                    f"[BalancedConceptBatch] Auto batch size: {previous_batch_size} -> "
+                    f"{self.train_config.batch_size} ({len(concept_ids)} logical characters from "
+                    f"{sum(len(sources) for sources in concept_source_counts.values())} dataset sources: "
+                    + ", ".join(f"{concept_id}={len(concept_source_counts[concept_id])}" for concept_id in concept_ids)
+                    + ")"
+                )
+                if enabled_rotation:
+                    print_acc(
+                        "[BalancedConceptBatch] Enabled independent dataset rotation for: "
+                        + ", ".join(enabled_rotation)
+                    )
+
         validate_configs(self.train_config, self.model_config, self.save_config, self.dataset_configs)
         
         do_profiler = self.get_conf('torch_profiler', False)
@@ -484,7 +526,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         for ev in events:
             print_acc(
                 f"[DatasetRotation] step={ev['step']} rotated '{ev['dataset_id']}' "
-                f"({ev['label']}): shard {ev['old_shard']} -> {ev['new_shard']} "
+                f"({ev['label']}): {ev.get('old_source_label', ev['label'])}"
+                f"/{ev.get('old_source_shard', ev['old_shard'])} -> "
+                f"{ev.get('new_source_label', ev['label'])}"
+                f"/{ev.get('new_source_shard', ev['new_shard'])} "
                 f"({ev['new_shard'] + 1}/{ev['num_shards']}) [reason={ev['reason']}]"
             )
         if events:
@@ -2409,6 +2454,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.data_loader = get_dataloader_from_datasets(
                 self.datasets, self.train_config.batch_size, self.sd,
                 pool_datasets=self.train_config.pool_datasets,
+                balanced_concept_batches=(
+                    self.train_config.inverse_dop
+                    and self.train_config.inverse_dop_balanced_batches
+                ),
+                concept_group_size=self.train_config.inverse_dop_group_size,
             )
             self.dataset_rotation_controller = getattr(self.data_loader, 'rotation_controller', None)
             if self._pending_rotation_state is not None and self.dataset_rotation_controller is not None:

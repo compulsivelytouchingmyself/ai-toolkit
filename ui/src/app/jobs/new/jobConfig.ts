@@ -25,7 +25,7 @@ export const defaultDatasetConfig: DatasetConfig = {
 export const defaultDatasetRotationConfig: DatasetRotationConfig = {
   enabled: true,
   trigger_mode: 'manual',
-  shard_size: 16,
+  shard_size: 24,
   num_shards: null,
   shard_seed: 42,
   shard_strategy: 'bucket_stratified',
@@ -73,6 +73,8 @@ export const defaultInverseDOPFields = {
   inverse_dop_preserve_negative: false,
   inverse_dop_preserve_multiplier: 0.5,
   inverse_dop_preserve_prob: 1.0,
+  inverse_dop_balanced_batches: true,
+  inverse_dop_group_size: 24,
 };
 
 export const defaultSliderConfig: SliderConfig = {

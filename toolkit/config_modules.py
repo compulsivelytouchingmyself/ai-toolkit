@@ -437,6 +437,10 @@ class DatasetRotationConfig:
         self.max_sampling_weight: float = float(kwargs.get('max_sampling_weight', 2.0))
         self.weight_ema_alpha: float = float(kwargs.get('weight_ema_alpha', 0.2))
         self.weight_temperature: float = float(kwargs.get('weight_temperature', 1.0))
+        # Internal/runtime option used by balanced multi-concept batching. When true,
+        # shard_size is an exact count of unique source objects and any remainder is
+        # retained as a reserve buffer instead of becoming a short final shard.
+        self.exact_shard_size: bool = bool(kwargs.get('exact_shard_size', False))
 
     def clone(self) -> 'DatasetRotationConfig':
         return DatasetRotationConfig(**self.__dict__)
@@ -586,6 +590,10 @@ class TrainConfig:
         self.inverse_dop_preserve_negative: bool = bool(kwargs.get('inverse_dop_preserve_negative', False))
         self.inverse_dop_preserve_multiplier: float = float(kwargs.get('inverse_dop_preserve_multiplier', 0.5))
         self.inverse_dop_preserve_prob: float = float(kwargs.get('inverse_dop_preserve_prob', 1.0))
+        # One item from every logical concept in each optimizer batch. Inverse DOP
+        # is already opt-in, so this defaults on inside that experimental workflow.
+        self.inverse_dop_balanced_batches: bool = bool(kwargs.get('inverse_dop_balanced_batches', True))
+        self.inverse_dop_group_size: int = int(kwargs.get('inverse_dop_group_size', 24))
         
         # legacy
         if match_adapter_assist and self.match_adapter_chance == 0.0:
@@ -1035,6 +1043,12 @@ class DatasetConfig:
         # logical rotation group identity & per-dataset independent rotation config
         self.rotation_dataset_id: Optional[str] = kwargs.get('rotation_dataset_id', None)
         self.rotation_label: Optional[str] = kwargs.get('rotation_label', None)
+        concept_group = kwargs.get('concept_group_id', None)
+        self.concept_group_id: Optional[str] = (
+            str(concept_group).strip()
+            if concept_group is not None and str(concept_group).strip() != ''
+            else None
+        )
         shard_size = kwargs.get('shard_size', None)
         self.shard_size: Optional[int] = int(shard_size) if shard_size is not None else None
         num_shards = kwargs.get('num_shards', None)
@@ -1855,6 +1869,10 @@ def validate_configs(
         if not (0.0 <= train_config.inverse_dop_preserve_prob <= 1.0):
             raise ValueError(
                 f"inverse_dop_preserve_prob must be in [0, 1], got {train_config.inverse_dop_preserve_prob}"
+            )
+        if train_config.inverse_dop_group_size < 1:
+            raise ValueError(
+                f"inverse_dop_group_size must be >= 1, got {train_config.inverse_dop_group_size}"
             )
         if train_config.train_text_encoder:
             raise ValueError("inverse_dop is not supported with train_text_encoder")

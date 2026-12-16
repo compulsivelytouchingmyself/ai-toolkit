@@ -13,6 +13,7 @@ import { apiClient } from '@/utils/api';
 import useSettings from '@/hooks/useSettings';
 import { pathJoin } from '@/utils/basic';
 import AutoCaptionButton from '@/components/AutoCaptionButton';
+import AutoSizeDatasetButton from '@/components/AutoSizeDatasetButton';
 import DatasetActionBar from '@/components/DatasetActionBar';
 import CaptionMonitor from '@/components/CaptionMonitor';
 import { CreatableSelectInput } from '@/components/formInputs';
@@ -151,6 +152,7 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
             setIsAutoCaptioning={setIsAutoCaptioning}
             captionExt={captionExt}
           />
+          <AutoSizeDatasetButton datasetName={datasetName} onComplete={() => window.location.reload()} />
           <Button
             className="text-white bg-slate-600 px-2 sm:px-3 py-1 rounded-md text-sm sm:text-base whitespace-nowrap"
             onClick={() => openImagesModal(datasetName, () => refreshImageList(datasetName))}

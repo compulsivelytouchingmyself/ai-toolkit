@@ -819,6 +819,11 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
 
 def dto_collation(batch: List['FileItemDTO']):
     # must be a module level function so spawned dataloader workers can pickle it
+    # A balanced concept BatchSampler hands us one already-batched list from each
+    # source dataset. Flatten those lists into the same ordinary DTO the trainer
+    # has always consumed.
+    if batch and isinstance(batch[0], (list, tuple)):
+        batch = [item for source_batch in batch for item in source_batch]
     return DataLoaderBatchDTO(
         file_items=batch
     )
@@ -829,6 +834,8 @@ def get_dataloader_from_datasets(
         batch_size=1,
         sd: 'StableDiffusion' = None,
         pool_datasets: bool = False,
+        balanced_concept_batches: bool = False,
+        concept_group_size: int = 24,
 ) -> DataLoader:
     if dataset_options is None or len(dataset_options) == 0:
         return None
@@ -858,6 +865,34 @@ def get_dataloader_from_datasets(
                 split_configs = preprocess_dataset_raw_config([opt_copy])
                 for x in split_configs:
                     dataset_config_list.append(DatasetConfig(**x))
+
+    rotation_non_reg = [
+        config for config in dataset_config_list
+        if not config.is_reg and getattr(config, 'rotation', None) is not None and config.rotation.enabled
+    ]
+    logical_concept_ids = {
+        (config.concept_group_id or config.concept_token or config.rotation_dataset_id)
+        for config in rotation_non_reg
+        if (config.concept_group_id or config.concept_token or config.rotation_dataset_id)
+    }
+    balanced_active = bool(
+        balanced_concept_batches
+        and len(logical_concept_ids) >= 2
+        and len(rotation_non_reg) == len([c for c in dataset_config_list if not c.is_reg])
+    )
+    if balanced_concept_batches and not balanced_active:
+        print_acc(
+            "[BalancedConceptBatch] Requested but not activated: at least two logical non-regularization "
+            "datasets must all have independent rotation enabled. Falling back to ordinary sampling."
+        )
+    if balanced_active:
+        for config in rotation_non_reg:
+            # Local datasets manufacture one-item batches; the cross-concept
+            # BatchSampler assembles the actual N-concept optimizer batch.
+            config.batch_size = 1
+            config.rotation.shard_size = max(1, int(concept_group_size))
+            config.rotation.num_shards = None
+            config.rotation.exact_shard_size = True
 
     for config in dataset_config_list:
         if config.type != 'image':
@@ -947,15 +982,29 @@ def get_dataloader_from_datasets(
                 raise ValueError("Independent dataset rotation is not supported on regularization datasets")
 
         from toolkit.dataset_rotation import build_rotation_controller_and_sampler
-        controller, rotation_sampler = build_rotation_controller_and_sampler(datasets, concatenated_dataset)
-        data_loader = DataLoader(
+        controller, rotation_sampler = build_rotation_controller_and_sampler(
+            datasets,
             concatenated_dataset,
-            batch_size=None,  # we batch in the datasets for now
-            drop_last=False,
-            sampler=rotation_sampler,
-            collate_fn=dto_collation,  # Use the custom collate function
-            **dataloader_kwargs
+            balanced_concept_batches=balanced_active,
+            concept_group_size=concept_group_size,
         )
+        if balanced_active:
+            data_loader = DataLoader(
+                concatenated_dataset,
+                batch_sampler=rotation_sampler,
+                collate_fn=dto_collation,
+                **dataloader_kwargs
+            )
+            data_loader.effective_batch_size = len(logical_concept_ids)
+        else:
+            data_loader = DataLoader(
+                concatenated_dataset,
+                batch_size=None,  # we batch in the datasets for now
+                drop_last=False,
+                sampler=rotation_sampler,
+                collate_fn=dto_collation,  # Use the custom collate function
+                **dataloader_kwargs
+            )
         data_loader.rotation_controller = controller
         data_loader.rotation_sampler = rotation_sampler
     elif has_buckets:

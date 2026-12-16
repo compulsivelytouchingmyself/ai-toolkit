@@ -38,6 +38,7 @@ interface RotationDatasetOption {
   label: string;
   activeShard?: number;
   numShards?: number;
+  activeSourceLabel?: string;
 }
 
 function getRotationDatasets(job: Job): RotationDatasetOption[] {
@@ -49,6 +50,7 @@ function getRotationDatasets(job: Job): RotationDatasetOption[] {
         label: String(info?.label || datasetId),
         activeShard: typeof info?.active_shard === 'number' ? info.active_shard : undefined,
         numShards: typeof info?.num_shards === 'number' ? info.num_shards : undefined,
+        activeSourceLabel: typeof info?.active_source_label === 'string' ? info.active_source_label : undefined,
       }));
       if (entries.length > 0) {
         return entries;
@@ -72,6 +74,9 @@ function getRotationDatasets(job: Job): RotationDatasetOption[] {
       if (!isEnabled) return;
 
       const rawId =
+        ds.concept_group_id ||
+        ds.trigger_word ||
+        ds.default_caption ||
         ds.rotation_dataset_id ||
         ds.rotation_group ||
         (ds as any).rotation_id ||
@@ -81,7 +86,7 @@ function getRotationDatasets(job: Job): RotationDatasetOption[] {
       if (seen.has(datasetId)) return;
       seen.add(datasetId);
 
-      const rawLabel = ds.rotation_label || ds.rotation_group || ds.name;
+      const rawLabel = ds.concept_group_id || ds.trigger_word || ds.default_caption || ds.rotation_label || ds.rotation_group || ds.name;
       let label =
         typeof rawLabel === 'string' && rawLabel.trim() !== '' ? rawLabel.trim() : '';
       if (!label && typeof ds.folder_path === 'string' && ds.folder_path.trim() !== '') {
@@ -374,6 +379,9 @@ export default function JobActionBar({
                       <span className="ml-auto text-xs text-gray-400 pl-2">
                         ({ds.activeShard + 1}/{ds.numShards})
                       </span>
+                    )}
+                    {ds.activeSourceLabel && (
+                      <span className="ml-1 text-violet-300">{ds.activeSourceLabel}</span>
                     )}
                   </div>
                 </MenuItem>

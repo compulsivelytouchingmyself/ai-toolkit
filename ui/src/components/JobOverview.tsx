@@ -55,6 +55,8 @@ export default function JobOverview({ job }: JobOverviewProps) {
         const samplingWeight = typeof info?.sampling_weight === 'number' ? info.sampling_weight : 1.0;
         const rollingLoss = typeof info?.rolling_loss === 'number' ? info.rolling_loss : null;
         const slope = typeof info?.slope === 'number' ? info.slope : null;
+        const activeSourceLabel = typeof info?.active_source_label === 'string' ? info.active_source_label : null;
+        const activeSourceShard = typeof info?.active_source_shard === 'number' ? info.active_source_shard : null;
         return {
           datasetId: typeof info?.dataset_id === 'string' && info.dataset_id ? info.dataset_id : datasetId,
           label: String(info?.label || datasetId),
@@ -66,6 +68,8 @@ export default function JobOverview({ job }: JobOverviewProps) {
           triggerMode: String(info?.trigger_mode || 'manual'),
           rollingLoss,
           slope,
+          activeSourceLabel,
+          activeSourceShard,
         };
       });
     } catch {
@@ -221,8 +225,14 @@ export default function JobOverview({ job }: JobOverviewProps) {
                         <span className="font-medium text-gray-100">{entry.label}</span>
                         <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-300">{entry.triggerMode}</span>
                         <span className="text-blue-300">
-                          Shard {entry.activeShard + 1}/{entry.numShards}
+                          Group {entry.activeShard + 1}/{entry.numShards}
                         </span>
+                        {entry.activeSourceLabel && (
+                          <span className="text-violet-300">
+                            Source: {entry.activeSourceLabel}
+                            {entry.activeSourceShard !== null ? ` / shard ${entry.activeSourceShard + 1}` : ''}
+                          </span>
+                        )}
                         <span className="text-gray-400">Steps: {entry.stepsInShard}</span>
                         <span className="text-gray-400">Switches: {entry.switchCount}</span>
                         <span className="text-gray-400">Weight: {entry.samplingWeight.toFixed(2)}x</span>
