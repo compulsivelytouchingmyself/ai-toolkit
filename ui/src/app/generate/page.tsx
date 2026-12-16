@@ -7,13 +7,18 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Check,
+  GitCompareArrows,
   Loader2,
   OctagonX,
   Play,
   Plus,
   Square,
   Sparkles,
+  SkipForward,
   SquareDashed,
+  ThumbsDown,
+  Trophy,
   Trash2,
   X,
 } from 'lucide-react';
@@ -132,6 +137,7 @@ function Card({
 function GeneratePageInner() {
   const searchParams = useSearchParams();
   const preferredJob = searchParams.get('job');
+  const feedbackMode = searchParams.get('mode') === 'feedback';
   const { gpuList } = useGPUInfo();
 
   // ---- engine lifecycle ----
@@ -354,6 +360,20 @@ function GeneratePageInner() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(persisted.sidebarOpen ?? true);
   const [cards, setCards] = useState<{ [key: string]: boolean }>(persisted.cards || {});
   const [loraModalOpen, setLoraModalOpen] = useState(false);
+  const [feedbackBatch, setFeedbackBatch] = useState<ResultItem[]>([]);
+  const [feedbackBest, setFeedbackBest] = useState<string | null>(null);
+  const [feedbackWorst, setFeedbackWorst] = useState<string | null>(null);
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackSaving, setFeedbackSaving] = useState(false);
+  const [feedbackMessage, setFeedbackMessage] = useState('');
+  const [feedbackCount, setFeedbackCount] = useState(0);
+  const [feedbackContext, setFeedbackContext] = useState<{
+    prompt: string;
+    arch: string;
+    model: Record<string, any>;
+    sample: Record<string, any>;
+    engineJobId: string | null;
+  } | null>(null);
   type LoraItem = { path: string; name: string; strength: number; disabled?: boolean };
   const loras: LoraItem[] = model.loras || [];
   const setLoras = (next: LoraItem[]) => setModel(m => ({ ...m, loras: next }));
@@ -475,9 +495,10 @@ function GeneratePageInner() {
 
   // one consumer for both a fresh /generate response and a /stream/{id}
   // reattach: everything the stage needs comes from the frames themselves
-  const consumeStream = async (res: Response, abort: AbortController) => {
+  const consumeStream = async (res: Response, abort: AbortController): Promise<ResultItem | null> => {
     let preview: PreviewInfo | null = null;
     let startInfo: { arch: string; prompt: string } = { arch, prompt: sample.prompt || '' };
+    let completed: ResultItem | null = null;
     // only the first latent of a run pulls the stage to the preview; after
     // that the user may browse history and come back via the live tile
     let shownPreview = false;
@@ -534,6 +555,7 @@ function GeneratePageInner() {
               prompt: startInfo.prompt,
               arch: startInfo.arch,
             };
+            completed = item;
             setResults(r => (r.some(x => x.path === item.path) ? r : [item, ...r]));
             setSelected(item);
             setShowPreview(false);
@@ -549,6 +571,7 @@ function GeneratePageInner() {
       },
       abort.signal,
     );
+    return completed;
   };
 
   const beginRun = () => {
@@ -578,14 +601,14 @@ function GeneratePageInner() {
     }
   };
 
-  const generate = async () => {
-    if (!ready || running) return;
+  const runGeneration = async (seedOverride?: number): Promise<ResultItem | null> => {
+    if (!ready) return null;
     const abort = beginRun();
     setStatusLine('Submitting');
     previewSizeRef.current = sample.width && sample.height ? { width: sample.width, height: sample.height } : null;
     const body: { model: any; sample: any; stream: any } = {
       model: { ...model, arch, loras: activeLoras },
-      sample: { ...sample, seed: sample.seed === '' ? -1 : sample.seed },
+      sample: { ...sample, seed: seedOverride ?? (sample.seed === '' ? -1 : sample.seed) },
       stream: { latents: 'raw', every_n_steps: 1, max_frames: 0 },
     };
     try {
@@ -605,11 +628,92 @@ function GeneratePageInner() {
           // storage unavailable
         }
       }
-      await consumeStream(res, abort);
+      return await consumeStream(res, abort);
     } catch (e: any) {
       if (e?.name !== 'AbortError') setError(e?.message || String(e));
+      return null;
     } finally {
       endRun();
+    }
+  };
+
+  const generate = () => runGeneration();
+
+  const generateFeedbackBatch = async () => {
+    if (!ready || running || feedbackBusy || !model.name_or_path) return;
+    setFeedbackBusy(true);
+    setFeedbackBatch([]);
+    setFeedbackBest(null);
+    setFeedbackWorst(null);
+    setFeedbackMessage('Walking three seeds...');
+    setFeedbackContext({
+      prompt: sample.prompt || '',
+      arch,
+      model: { ...model, arch, loras: activeLoras.map(lora => ({ ...lora })) },
+      sample: { ...sample },
+      engineJobId,
+    });
+    const configuredSeed = Number(sample.seed);
+    const baseSeed =
+      Number.isFinite(configuredSeed) && configuredSeed >= 0
+        ? Math.floor(configuredSeed)
+        : crypto.getRandomValues(new Uint32Array(1))[0];
+    const batch: ResultItem[] = [];
+    try {
+      for (let index = 0; index < 3; index++) {
+        setFeedbackMessage(`Generating candidate ${index + 1} of 3...`);
+        const item = await runGeneration((baseSeed + index) >>> 0);
+        if (!item) break;
+        batch.push(item);
+        setFeedbackBatch([...batch]);
+      }
+      setFeedbackMessage(
+        batch.length === 3 ? 'Choose the best and the worst.' : 'The batch stopped before all three completed.',
+      );
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const submitFeedback = async (decision: 'ranked' | 'skipped') => {
+    if (feedbackBatch.length !== 3 || feedbackSaving) return;
+    if (decision === 'ranked' && (!feedbackBest || !feedbackWorst || feedbackBest === feedbackWorst)) return;
+    setFeedbackSaving(true);
+    setFeedbackMessage(decision === 'ranked' ? 'Saving preference...' : 'Skipping this batch...');
+    try {
+      await apiClient.post('/api/preferences', {
+        decision,
+        bestPath: decision === 'ranked' ? feedbackBest : undefined,
+        worstPath: decision === 'ranked' ? feedbackWorst : undefined,
+        candidates: feedbackBatch.map(({ path, seed, width, height, kind, ext, request_id }) => ({
+          path,
+          seed,
+          width,
+          height,
+          kind,
+          ext,
+          request_id,
+        })),
+        prompt: feedbackContext?.prompt ?? sample.prompt ?? '',
+        arch: feedbackContext?.arch ?? arch,
+        model: feedbackContext?.model ?? { ...model, arch, loras: activeLoras },
+        sample: { ...(feedbackContext?.sample ?? sample), seed_walk: feedbackBatch.map(item => item.seed) },
+        engineJobId: feedbackContext?.engineJobId ?? engineJobId,
+      });
+      setFeedbackCount(count => count + (decision === 'ranked' ? 1 : 0));
+      setFeedbackMessage(
+        decision === 'ranked'
+          ? 'Preference saved. Ready for another round.'
+          : 'Skipped. No preference pair was created.',
+      );
+      setFeedbackBatch([]);
+      setFeedbackBest(null);
+      setFeedbackWorst(null);
+      setFeedbackContext(null);
+    } catch (e: any) {
+      setFeedbackMessage(`Save failed: ${e?.response?.data?.error || e?.message || e}`);
+    } finally {
+      setFeedbackSaving(false);
     }
   };
 
@@ -668,7 +772,7 @@ function GeneratePageInner() {
 
   // ctrl/cmd+enter anywhere on the page generates (the prompt textarea included)
   const generateRef = useRef(generate);
-  generateRef.current = generate;
+  generateRef.current = feedbackMode ? generateFeedbackBatch : generate;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.repeat) {
@@ -715,8 +819,15 @@ function GeneratePageInner() {
     <>
       <TopBar>
         <div className="flex items-center gap-2">
-          <Sparkles className="w-5 h-5 text-blue-400" />
-          <h1 className="text-base sm:text-lg">Generate</h1>
+          {feedbackMode ? (
+            <GitCompareArrows className="w-5 h-5 text-violet-400" />
+          ) : (
+            <Sparkles className="w-5 h-5 text-blue-400" />
+          )}
+          <h1 className="text-base sm:text-lg">{feedbackMode ? 'Human Feedback' : 'Generate'}</h1>
+          {feedbackMode && feedbackCount > 0 && (
+            <span className="text-xs text-gray-500">{feedbackCount} saved this session</span>
+          )}
         </div>
         <div className="flex-1" />
         <div className="flex items-center gap-2 text-xs sm:text-sm">
@@ -825,187 +936,309 @@ function GeneratePageInner() {
           {/* ---- center: stage + history strip ---- */}
           <div className="flex-1 min-w-0 flex flex-col">
             <div className="flex-1 min-h-0 relative bg-black/40 m-2 mb-0 rounded-xl border border-gray-800 overflow-hidden">
-              {/* status strip over the stage */}
-              <div className="absolute top-0 left-0 right-0 z-10 px-3 py-1.5 flex items-center gap-2 text-xs text-gray-300 bg-gradient-to-b from-gray-950/80 to-transparent">
-                {running && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />}
-                <span className="truncate" title={running ? statusLine : undefined}>
-                  {running
-                    ? statusLine
-                    : selected
-                      ? `${selected.arch} · seed ${selected.seed}${selected.seconds ? ` · ${selected.seconds.toFixed(1)}s${selected.steps ? ` / ${selected.steps} steps` : ''}` : ''}`
-                      : ''}
-                </span>
-                {progress ? (
-                  <span className="text-gray-400 shrink-0">
-                    step {progress.step}
-                    {progress.total ? `/${progress.total}` : ''} · {progress.elapsed.toFixed(1)}s
-                  </span>
-                ) : null}
-                <div className="flex-1" />
-                {running && (
-                  <Button
-                    onClick={cancel}
-                    className="px-2 py-0.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-200 text-xs"
-                  >
-                    Cancel
-                  </Button>
-                )}
-                {!running && busyRequestId && (
-                  <>
-                    <span className="text-amber-300 truncate">
-                      Engine busy: {health.current.arch}
-                      {health.current.total_steps ? ` ${health.current.step}/${health.current.total_steps}` : ''}
+              {feedbackMode ? (
+                <div className="absolute inset-0 overflow-y-auto p-4 sm:p-6 flex flex-col">
+                  <div className="text-center mb-5">
+                    <h2 className="text-lg font-semibold text-gray-100">Best, worst, or skip</h2>
+                    <p className="text-sm text-gray-400 mt-1">
+                      Same prompt and weights, three consecutive seeds. Unselected candidates remain neutral.
+                    </p>
+                    {feedbackMessage && <p className="text-xs text-violet-300 mt-2">{feedbackMessage}</p>}
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 flex-1 min-h-0">
+                    {[0, 1, 2].map(index => {
+                      const item = feedbackBatch[index];
+                      const isBest = !!item && feedbackBest === item.path;
+                      const isWorst = !!item && feedbackWorst === item.path;
+                      return (
+                        <div
+                          key={index}
+                          className={`rounded-xl border bg-gray-950/70 overflow-hidden flex flex-col min-h-[260px] ${isBest ? 'border-emerald-500' : isWorst ? 'border-rose-500' : 'border-gray-800'}`}
+                        >
+                          <div className="flex-1 min-h-0 flex items-center justify-center bg-black/30 relative">
+                            {item ? (
+                              item.kind === 'video' ? (
+                                <video src={resultUrl(item)} controls loop className="max-w-full max-h-full" />
+                              ) : (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  src={resultUrl(item)}
+                                  alt={`Candidate ${index + 1}`}
+                                  className="max-w-full max-h-full object-contain"
+                                />
+                              )
+                            ) : feedbackBusy ? (
+                              <Loader2 className="w-7 h-7 animate-spin text-violet-400" />
+                            ) : (
+                              <span className="text-sm text-gray-600">Candidate {index + 1}</span>
+                            )}
+                          </div>
+                          <div className="p-3 border-t border-gray-800">
+                            <div className="text-xs text-gray-500 mb-2">{item ? `Seed ${item.seed}` : 'Waiting'}</div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={!item || feedbackSaving}
+                                onClick={() => {
+                                  if (!item) return;
+                                  setFeedbackBest(isBest ? null : item.path);
+                                  if (feedbackWorst === item.path) setFeedbackWorst(null);
+                                }}
+                                className={`px-2 py-1.5 rounded-md text-xs flex items-center justify-center gap-1 disabled:opacity-30 ${isBest ? 'bg-emerald-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-emerald-900'}`}
+                              >
+                                <Trophy className="w-3.5 h-3.5" /> Best
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!item || feedbackSaving}
+                                onClick={() => {
+                                  if (!item) return;
+                                  setFeedbackWorst(isWorst ? null : item.path);
+                                  if (feedbackBest === item.path) setFeedbackBest(null);
+                                }}
+                                className={`px-2 py-1.5 rounded-md text-xs flex items-center justify-center gap-1 disabled:opacity-30 ${isWorst ? 'bg-rose-700 text-white' : 'bg-gray-800 text-gray-300 hover:bg-rose-950'}`}
+                              >
+                                <ThumbsDown className="w-3.5 h-3.5" /> Worst
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-5 flex flex-wrap justify-center gap-3">
+                    {feedbackBatch.length === 3 ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!feedbackBest || !feedbackWorst || feedbackBest === feedbackWorst || feedbackSaving}
+                          onClick={() => submitFeedback('ranked')}
+                          className="px-4 py-2 rounded-md bg-emerald-700 hover:bg-emerald-600 disabled:opacity-35 text-white text-sm flex items-center gap-2"
+                        >
+                          {feedbackSaving ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Check className="w-4 h-4" />
+                          )}{' '}
+                          Save choice
+                        </button>
+                        <button
+                          type="button"
+                          disabled={feedbackSaving}
+                          onClick={() => submitFeedback('skipped')}
+                          className="px-4 py-2 rounded-md bg-gray-800 hover:bg-gray-700 disabled:opacity-35 text-gray-200 text-sm flex items-center gap-2"
+                        >
+                          <SkipForward className="w-4 h-4" /> Skip
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!ready || running || feedbackBusy || !model.name_or_path}
+                        onClick={generateFeedbackBatch}
+                        className="px-5 py-2 rounded-md bg-violet-700 hover:bg-violet-600 disabled:opacity-35 text-white text-sm flex items-center gap-2"
+                      >
+                        {feedbackBusy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <GitCompareArrows className="w-4 h-4" />
+                        )}{' '}
+                        Generate three
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* status strip over the stage */}
+                  <div className="absolute top-0 left-0 right-0 z-10 px-3 py-1.5 flex items-center gap-2 text-xs text-gray-300 bg-gradient-to-b from-gray-950/80 to-transparent">
+                    {running && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />}
+                    <span className="truncate" title={running ? statusLine : undefined}>
+                      {running
+                        ? statusLine
+                        : selected
+                          ? `${selected.arch} · seed ${selected.seed}${selected.seconds ? ` · ${selected.seconds.toFixed(1)}s${selected.steps ? ` / ${selected.steps} steps` : ''}` : ''}`
+                          : ''}
                     </span>
-                    <Button
-                      onClick={cancelBusy}
-                      className="px-2 py-0.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-200 text-xs"
-                    >
-                      Cancel
-                    </Button>
-                  </>
-                )}
-              </div>
-              {progress?.total ? (
-                <div className="absolute top-0 left-0 right-0 h-0.5 bg-gray-800 z-10">
-                  <div
-                    className="h-0.5 bg-blue-500 transition-all"
-                    style={{ width: `${Math.min(100, (progress.step / progress.total) * 100)}%` }}
-                  />
-                </div>
-              ) : null}
-              {error && (
-                <div className="absolute bottom-3 left-3 right-3 z-10 text-rose-300 text-sm bg-rose-950/70 rounded px-3 py-2 whitespace-pre-wrap">
-                  {error}
-                </div>
-              )}
-
-              {/* live latent preview: shown while generating (or when nothing is selected) */}
-              <div className={`absolute inset-3 flex items-center justify-center ${showPreview ? '' : 'hidden'}`}>
-                <canvas ref={canvasRef} className="max-w-full max-h-full rounded" style={{ imageRendering: 'auto' }} />
-                {!running && framesRef.current.length === 0 && (
-                  <div className="absolute text-gray-600 text-sm">Your generation will appear here</div>
-                )}
-              </div>
-
-              {/* selected result replaces the preview */}
-              {!showPreview && selected && (
-                <div className="absolute inset-3 flex items-center justify-center">
-                  {selected.kind === 'video' ? (
-                    <video
-                      key={selected.path}
-                      src={resultUrl(selected)}
-                      controls
-                      autoPlay
-                      loop
-                      className="max-w-full max-h-full rounded"
-                    />
-                  ) : selected.kind === 'audio' ? (
-                    <div className="w-full max-w-xl bg-gray-900 rounded-xl p-6 text-center">
-                      <div className="text-gray-300 text-sm mb-4 truncate" title={selected.prompt}>
-                        {selected.prompt}
-                      </div>
-                      <audio key={selected.path} src={resultUrl(selected)} controls autoPlay className="w-full" />
-                    </div>
-                  ) : (
-                    <a
-                      href={resultUrl(selected)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="w-full h-full flex items-center justify-center"
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        key={selected.path}
-                        src={resultUrl(selected)}
-                        alt={selected.prompt}
-                        className="max-w-full max-h-full rounded object-contain"
+                    {progress ? (
+                      <span className="text-gray-400 shrink-0">
+                        step {progress.step}
+                        {progress.total ? `/${progress.total}` : ''} · {progress.elapsed.toFixed(1)}s
+                      </span>
+                    ) : null}
+                    <div className="flex-1" />
+                    {running && (
+                      <Button
+                        onClick={cancel}
+                        className="px-2 py-0.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-200 text-xs"
+                      >
+                        Cancel
+                      </Button>
+                    )}
+                    {!running && busyRequestId && (
+                      <>
+                        <span className="text-amber-300 truncate">
+                          Engine busy: {health.current.arch}
+                          {health.current.total_steps ? ` ${health.current.step}/${health.current.total_steps}` : ''}
+                        </span>
+                        <Button
+                          onClick={cancelBusy}
+                          className="px-2 py-0.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-200 text-xs"
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  {progress?.total ? (
+                    <div className="absolute top-0 left-0 right-0 h-0.5 bg-gray-800 z-10">
+                      <div
+                        className="h-0.5 bg-blue-500 transition-all"
+                        style={{ width: `${Math.min(100, (progress.step / progress.total) * 100)}%` }}
                       />
-                    </a>
+                    </div>
+                  ) : null}
+                  {error && (
+                    <div className="absolute bottom-3 left-3 right-3 z-10 text-rose-300 text-sm bg-rose-950/70 rounded px-3 py-2 whitespace-pre-wrap">
+                      {error}
+                    </div>
                   )}
-                </div>
+
+                  {/* live latent preview: shown while generating (or when nothing is selected) */}
+                  <div className={`absolute inset-3 flex items-center justify-center ${showPreview ? '' : 'hidden'}`}>
+                    <canvas
+                      ref={canvasRef}
+                      className="max-w-full max-h-full rounded"
+                      style={{ imageRendering: 'auto' }}
+                    />
+                    {!running && framesRef.current.length === 0 && (
+                      <div className="absolute text-gray-600 text-sm">Your generation will appear here</div>
+                    )}
+                  </div>
+
+                  {/* selected result replaces the preview */}
+                  {!showPreview && selected && (
+                    <div className="absolute inset-3 flex items-center justify-center">
+                      {selected.kind === 'video' ? (
+                        <video
+                          key={selected.path}
+                          src={resultUrl(selected)}
+                          controls
+                          autoPlay
+                          loop
+                          className="max-w-full max-h-full rounded"
+                        />
+                      ) : selected.kind === 'audio' ? (
+                        <div className="w-full max-w-xl bg-gray-900 rounded-xl p-6 text-center">
+                          <div className="text-gray-300 text-sm mb-4 truncate" title={selected.prompt}>
+                            {selected.prompt}
+                          </div>
+                          <audio key={selected.path} src={resultUrl(selected)} controls autoPlay className="w-full" />
+                        </div>
+                      ) : (
+                        <a
+                          href={resultUrl(selected)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="w-full h-full flex items-center justify-center"
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            key={selected.path}
+                            src={resultUrl(selected)}
+                            alt={selected.prompt}
+                            className="max-w-full max-h-full rounded object-contain"
+                          />
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
             {/* history strip */}
-            <div className="h-20 shrink-0 m-2 flex items-center gap-2">
-              <div className="flex-1 min-w-0 h-full flex items-center gap-2 overflow-x-auto overflow-y-hidden">
-                {running && (
+            {!feedbackMode && (
+              <div className="h-20 shrink-0 m-2 flex items-center gap-2">
+                <div className="flex-1 min-w-0 h-full flex items-center gap-2 overflow-x-auto overflow-y-hidden">
+                  {running && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPreview(true)}
+                      title="Back to the live preview"
+                      className={`h-16 w-16 shrink-0 rounded-md overflow-hidden border-2 ${showPreview ? 'border-blue-500' : 'border-transparent hover:border-gray-600'} bg-gray-800 relative flex items-center justify-center`}
+                    >
+                      <canvas ref={thumbRef} className="max-w-full max-h-full" />
+                      <span className="absolute bottom-0.5 right-0.5 rounded bg-gray-950/80 p-0.5">
+                        <Loader2 className="w-3 h-3 animate-spin text-blue-400" />
+                      </span>
+                    </button>
+                  )}
+                  {results.length === 0 && !running ? (
+                    <div className="text-[11px] text-gray-600 px-1">History</div>
+                  ) : (
+                    results.map(r => {
+                      const isSel = selected?.path === r.path && !showPreview;
+                      return (
+                        <div key={`${r.request_id}-${r.path}`} className="relative shrink-0 group">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelected(r);
+                              setShowPreview(false);
+                            }}
+                            title={`${r.arch} · seed ${r.seed} · ${r.prompt}`}
+                            className={`h-16 w-16 rounded-md overflow-hidden border-2 ${isSel ? 'border-blue-500' : 'border-transparent hover:border-gray-600'} bg-gray-800 block`}
+                          >
+                            {r.kind === 'audio' ? (
+                              <div className="relative w-full h-full flex items-center justify-center text-gray-400 text-[10px]">
+                                audio
+                                {/* embedded waveform cover; falls back to the label when the file has none */}
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={`/api/audio/art/${encodeFilePathForUrl(r.path)}`}
+                                  alt=""
+                                  className="absolute inset-0 w-full h-full object-cover"
+                                  onError={e => {
+                                    (e.target as HTMLImageElement).style.display = 'none';
+                                  }}
+                                />
+                              </div>
+                            ) : r.kind === 'video' ? (
+                              <video src={resultUrl(r)} muted className="w-full h-full object-cover" />
+                            ) : (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img src={resultUrl(r)} alt="" className="w-full h-full object-cover" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              deleteResults([r]);
+                            }}
+                            title="Delete"
+                            className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-gray-900 border border-gray-600 text-gray-300 hover:bg-red-700 hover:text-white items-center justify-center hidden group-hover:flex"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                {results.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setShowPreview(true)}
-                    title="Back to the live preview"
-                    className={`h-16 w-16 shrink-0 rounded-md overflow-hidden border-2 ${showPreview ? 'border-blue-500' : 'border-transparent hover:border-gray-600'} bg-gray-800 relative flex items-center justify-center`}
+                    onClick={deleteAll}
+                    title="Delete all results"
+                    className="shrink-0 h-16 w-10 rounded-md border border-gray-800 text-gray-500 hover:text-red-400 hover:border-red-900 flex items-center justify-center"
                   >
-                    <canvas ref={thumbRef} className="max-w-full max-h-full" />
-                    <span className="absolute bottom-0.5 right-0.5 rounded bg-gray-950/80 p-0.5">
-                      <Loader2 className="w-3 h-3 animate-spin text-blue-400" />
-                    </span>
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 )}
-                {results.length === 0 && !running ? (
-                  <div className="text-[11px] text-gray-600 px-1">History</div>
-                ) : (
-                  results.map(r => {
-                    const isSel = selected?.path === r.path && !showPreview;
-                    return (
-                      <div key={`${r.request_id}-${r.path}`} className="relative shrink-0 group">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelected(r);
-                            setShowPreview(false);
-                          }}
-                          title={`${r.arch} · seed ${r.seed} · ${r.prompt}`}
-                          className={`h-16 w-16 rounded-md overflow-hidden border-2 ${isSel ? 'border-blue-500' : 'border-transparent hover:border-gray-600'} bg-gray-800 block`}
-                        >
-                          {r.kind === 'audio' ? (
-                            <div className="relative w-full h-full flex items-center justify-center text-gray-400 text-[10px]">
-                              audio
-                              {/* embedded waveform cover; falls back to the label when the file has none */}
-                              {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img
-                                src={`/api/audio/art/${encodeFilePathForUrl(r.path)}`}
-                                alt=""
-                                className="absolute inset-0 w-full h-full object-cover"
-                                onError={e => {
-                                  (e.target as HTMLImageElement).style.display = 'none';
-                                }}
-                              />
-                            </div>
-                          ) : r.kind === 'video' ? (
-                            <video src={resultUrl(r)} muted className="w-full h-full object-cover" />
-                          ) : (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={resultUrl(r)} alt="" className="w-full h-full object-cover" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            deleteResults([r]);
-                          }}
-                          title="Delete"
-                          className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-gray-900 border border-gray-600 text-gray-300 hover:bg-red-700 hover:text-white items-center justify-center hidden group-hover:flex"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    );
-                  })
-                )}
               </div>
-              {results.length > 0 && (
-                <button
-                  type="button"
-                  onClick={deleteAll}
-                  title="Delete all results"
-                  className="shrink-0 h-16 w-10 rounded-md border border-gray-800 text-gray-500 hover:text-red-400 hover:border-red-900 flex items-center justify-center"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              )}
-            </div>
+            )}
           </div>
 
           {/* ---- right: collapsible model + prompt sidebar ---- */}
@@ -1340,12 +1573,19 @@ function GeneratePageInner() {
               {/* always-visible action bar */}
               <div className="shrink-0 p-2 border-t border-gray-800 bg-gray-900 flex gap-2">
                 <Button
-                  onClick={generate}
-                  disabled={!ready || running || !model.name_or_path}
+                  onClick={feedbackMode ? generateFeedbackBatch : generate}
+                  disabled={!ready || running || feedbackBusy || !model.name_or_path}
                   className="flex-1 px-3 py-1.5 rounded-md bg-blue-700 hover:bg-blue-600 disabled:opacity-40 text-white text-sm flex items-center justify-center gap-2"
                   title="Ctrl/Cmd + Enter"
                 >
-                  {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />} Generate
+                  {running || feedbackBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : feedbackMode ? (
+                    <GitCompareArrows className="w-4 h-4" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}{' '}
+                  {feedbackMode ? 'Generate three' : 'Generate'}
                 </Button>
                 {running && (
                   <Button onClick={cancel} className="px-3 py-2 rounded-md bg-gray-700 hover:bg-gray-600 text-white">
