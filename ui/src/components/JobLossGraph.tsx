@@ -6,6 +6,7 @@ import { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 import { openConfirm } from '@/components/ConfirmModal';
+import { Popover, PopoverButton, PopoverPanel } from '@headlessui/react';
 
 interface Props {
   job: Job;
@@ -31,6 +32,7 @@ function clamp01(x: number) {
 // Fallback canvas height used before the container has been measured.
 const FALLBACK_CANVAS_HEIGHT = 360;
 const MIN_CANVAS_HEIGHT = 160;
+const MAX_ACTIVE_SERIES = 2;
 
 // Compute canvas size so uPlot's canvas + its HTML legend fit inside `host`.
 // `host` should be a layout-controlled wrapper (NOT the uPlot mount node, since
@@ -229,6 +231,12 @@ export default function JobLossGraph({ job }: Props) {
       for (const k of Object.keys(next)) {
         if (!lossKeys.includes(k)) delete next[k];
       }
+      // More than two independent scales makes the graph and its axes
+      // unreadable. Normalize older persisted selections to the first two.
+      const selected = lossKeys.filter(
+        k => next[k] ?? persistedEnabledRef.current?.[k] ?? (k === 'loss/loss' || k === 'val/loss'),
+      );
+      for (const k of selected.slice(MAX_ACTIVE_SERIES)) next[k] = false;
       return next;
     });
   }, [lossKeys]);
@@ -238,9 +246,7 @@ export default function JobLossGraph({ job }: Props) {
   // rendering as enabled and getting pruned a frame later.
   const activeKeys = useMemo(
     () =>
-      lossKeys.filter(
-        k => enabled[k] ?? persistedEnabledRef.current?.[k] ?? (k === 'loss/loss' || k === 'val/loss'),
-      ),
+      lossKeys.filter(k => enabled[k] ?? persistedEnabledRef.current?.[k] ?? (k === 'loss/loss' || k === 'val/loss')),
     [lossKeys, enabled],
   );
 
@@ -581,6 +587,12 @@ export default function JobLossGraph({ job }: Props) {
   }, [deleteRange, handleResetZoom]);
 
   const totalPoints = built.data[0]?.length ?? 0;
+  const seriesButtonLabel =
+    activeKeys.length === 0
+      ? 'Choose a series'
+      : activeKeys.length === 1
+        ? activeKeys[0]
+        : `${activeKeys[0]} + ${activeKeys[1]}`;
 
   return (
     <div className="bg-gray-900 rounded-xl shadow-lg overflow-hidden border border-gray-800 flex flex-col h-full">
@@ -657,31 +669,59 @@ export default function JobLossGraph({ job }: Props) {
             </div>
           </div>
 
-          <div className="bg-gray-950 border border-gray-800 rounded-lg p-3">
-            <label className="block text-xs text-gray-400 mb-2">Series</label>
+          <div className="bg-gray-950 border border-gray-800 rounded-lg p-3 min-w-0">
+            <label className="block text-xs text-gray-400 mb-2">Series (choose up to 2)</label>
             {lossKeys.length === 0 ? (
               <div className="text-sm text-gray-400">No loss keys found yet.</div>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {lossKeys.map(k => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => setEnabled(prev => ({ ...prev, [k]: !(prev[k] ?? true) }))}
-                    className={[
-                      'px-3 py-1 rounded-md text-xs border transition-colors',
-                      enabled[k] === false
-                        ? 'bg-gray-900 text-gray-400 border-gray-800 hover:bg-gray-800/60'
-                        : 'bg-gray-900 text-gray-200 border-gray-800 hover:bg-gray-800/60',
-                    ].join(' ')}
-                    aria-pressed={enabled[k] !== false}
-                    title={k}
-                  >
-                    <span className="inline-block h-2 w-2 rounded-full mr-2" style={{ background: colorByKey[k] }} />
-                    {k}
-                  </button>
-                ))}
-              </div>
+              <Popover className="relative">
+                <PopoverButton className="w-full min-w-0 flex items-center justify-between gap-3 rounded-md border border-gray-700 bg-gray-900 px-3 py-2 text-left text-xs text-gray-200 hover:bg-gray-800/70 focus:outline-none focus:ring-1 focus:ring-blue-500/60">
+                  <span className="truncate">{seriesButtonLabel}</span>
+                  <span className="shrink-0 text-gray-500" aria-hidden="true">
+                    ▾
+                  </span>
+                </PopoverButton>
+                <PopoverPanel className="absolute z-30 mt-2 w-full max-h-64 overflow-y-auto overscroll-contain rounded-md border border-gray-700 bg-gray-900 p-1 shadow-xl">
+                  {lossKeys.map(k => {
+                    const isEnabled =
+                      enabled[k] ?? persistedEnabledRef.current?.[k] ?? (k === 'loss/loss' || k === 'val/loss');
+                    const selectionLimitReached = !isEnabled && activeKeys.length >= MAX_ACTIVE_SERIES;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        disabled={selectionLimitReached}
+                        onClick={() => setEnabled(prev => ({ ...prev, [k]: !isEnabled }))}
+                        className={[
+                          'w-full flex items-center gap-2 rounded px-2 py-2 text-left text-xs transition-colors',
+                          isEnabled
+                            ? 'bg-blue-500/10 text-blue-200 hover:bg-blue-500/15'
+                            : selectionLimitReached
+                              ? 'text-gray-600 cursor-not-allowed'
+                              : 'text-gray-300 hover:bg-gray-800',
+                        ].join(' ')}
+                        aria-pressed={isEnabled}
+                        title={selectionLimitReached ? 'Turn off a selected series before choosing another.' : k}
+                      >
+                        <span
+                          className={[
+                            'flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px]',
+                            isEnabled ? 'border-blue-400 bg-blue-500 text-white' : 'border-gray-600',
+                          ].join(' ')}
+                          aria-hidden="true"
+                        >
+                          {isEnabled ? '✓' : ''}
+                        </span>
+                        <span
+                          className="inline-block h-2 w-2 shrink-0 rounded-full"
+                          style={{ background: colorByKey[k] }}
+                        />
+                        <span className="truncate">{k}</span>
+                      </button>
+                    );
+                  })}
+                </PopoverPanel>
+              </Popover>
             )}
           </div>
 
