@@ -292,6 +292,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if (
             self.train_config.inverse_dop
             and self.train_config.inverse_dop_balanced_batches
+            and self.train_config.inverse_dop_batch_mode != 'standard'
         ):
             concept_ids = []
             concept_source_counts = {}
@@ -310,7 +311,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     concept_ids.append(concept_id)
             if len(concept_ids) >= 2:
                 previous_batch_size = self.train_config.batch_size
-                self.train_config.batch_size = len(concept_ids)
+                if self.train_config.inverse_dop_batch_mode == 'round_robin':
+                    self.train_config.batch_size = 1
+                else:
+                    self.train_config.batch_size = len(concept_ids)
                 enabled_rotation = []
                 for dataset in self.dataset_configs:
                     if dataset.is_reg:
@@ -319,7 +323,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         dataset.rotation.enabled = True
                         enabled_rotation.append(dataset.rotation_dataset_id)
                 print_acc(
-                    f"[BalancedConceptBatch] Auto batch size: {previous_batch_size} -> "
+                    f"[ConceptBatch:{self.train_config.inverse_dop_batch_mode}] Auto batch size: "
+                    f"{previous_batch_size} -> "
                     f"{self.train_config.batch_size} ({len(concept_ids)} logical characters from "
                     f"{sum(len(sources) for sources in concept_source_counts.values())} dataset sources: "
                     + ", ".join(f"{concept_id}={len(concept_source_counts[concept_id])}" for concept_id in concept_ids)
@@ -327,7 +332,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 )
                 if enabled_rotation:
                     print_acc(
-                        "[BalancedConceptBatch] Enabled independent dataset rotation for: "
+                        f"[ConceptBatch:{self.train_config.inverse_dop_batch_mode}] "
+                        "Enabled independent dataset rotation for: "
                         + ", ".join(enabled_rotation)
                     )
 
@@ -2457,8 +2463,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 balanced_concept_batches=(
                     self.train_config.inverse_dop
                     and self.train_config.inverse_dop_balanced_batches
+                    and self.train_config.inverse_dop_batch_mode != 'standard'
                 ),
                 concept_group_size=self.train_config.inverse_dop_group_size,
+                concept_batch_mode=self.train_config.inverse_dop_batch_mode,
+                concept_batches_per_step=max(1, int(self.train_config.gradient_accumulation)),
             )
             self.dataset_rotation_controller = getattr(self.data_loader, 'rotation_controller', None)
             if self._pending_rotation_state is not None and self.dataset_rotation_controller is not None:

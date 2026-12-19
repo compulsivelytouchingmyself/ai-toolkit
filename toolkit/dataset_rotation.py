@@ -1299,12 +1299,77 @@ class BalancedConceptBatchSampler(Sampler[List[int]]):
             ]
 
 
+class RoundRobinConceptBatchSampler(BalancedConceptBatchSampler):
+    """Yield one logical concept at a time in stable round-robin order.
+
+    Each yielded list contains exactly one global ConcatDataset index, so the
+    resulting training batch size is one. ``batches_per_step`` repeats a concept
+    when the trainer consumes multiple micro-batches inside one displayed
+    training step (the ``gradient_accumulation`` setting).
+    """
+
+    def __init__(
+        self,
+        datasets: List['AiToolkitDataset'],
+        concat_dataset: ConcatDataset,
+        controller: DatasetRotationController,
+        seed: int = 42,
+        batches_per_step: int = 1,
+    ):
+        super().__init__(datasets, concat_dataset, controller, seed=seed)
+        self.batches_per_step = max(1, int(batches_per_step))
+
+    def _eligible_count(self, eligible: Dict[str, Dict[str, List[int]]], dataset_id: str) -> int:
+        return sum(len(indices) for indices in eligible[dataset_id].values())
+
+    def _cycles_per_epoch(self, eligible: Dict[str, Dict[str, List[int]]]) -> int:
+        minimum = min(self._eligible_count(eligible, dataset_id) for dataset_id in self.group_ids)
+        return max(1, minimum // self.batches_per_step)
+
+    def __len__(self) -> int:
+        eligible = self._eligible()
+        if not eligible:
+            return 0
+        return self._cycles_per_epoch(eligible) * len(self.group_ids) * self.batches_per_step
+
+    def __iter__(self):
+        initial = self._eligible()
+        empty = [
+            dataset_id
+            for dataset_id in self.group_ids
+            if self._eligible_count(initial, dataset_id) == 0
+        ]
+        if empty:
+            raise ValueError(
+                "Round-robin concept batching found no eligible items for: " + ", ".join(empty)
+            )
+
+        cycles = self._cycles_per_epoch(initial)
+        for _ in range(cycles):
+            for dataset_id in self.group_ids:
+                for _micro_batch in range(self.batches_per_step):
+                    current = self._eligible()
+                    candidates = [
+                        index
+                        for indices in current[dataset_id].values()
+                        for index in indices
+                    ]
+                    if not candidates:
+                        raise ValueError(
+                            "Round-robin concept batching lost all eligible items for "
+                            f"'{dataset_id}' after dataset rotation"
+                        )
+                    yield [self._draw(dataset_id, '__all__', candidates)]
+
+
 def build_rotation_controller_and_sampler(
     datasets: List['AiToolkitDataset'],
     concat_dataset: ConcatDataset,
     seed: int = 42,
     balanced_concept_batches: bool = False,
     concept_group_size: int = 24,
+    concept_batch_mode: str = 'balanced',
+    concept_batches_per_step: int = 1,
 ) -> Tuple[DatasetRotationController, Sampler]:
     states: Dict[str, DatasetRotationState] = {}
     if balanced_concept_batches:
@@ -1420,8 +1485,15 @@ def build_rotation_controller_and_sampler(
                 + ", ".join(f"{k}={sorted(v)}" for k, v in resolutions.items())
                 + ". Use the same resolution for every character whenever possible."
             )
+        effective_batch_size = 1 if concept_batch_mode == 'round_robin' else len(states)
+        schedule_description = (
+            "one character per training step"
+            if concept_batch_mode == 'round_robin'
+            else "one item per character"
+        )
         print_acc(
-            f"[BalancedConceptBatch] batch_size={len(states)} (one item per character), "
+            f"[ConceptBatch:{concept_batch_mode}] batch_size={effective_batch_size} "
+            f"({schedule_description}), "
             f"group_size={int(concept_group_size)}; "
             + ", ".join(
                 f"{dataset_id}: sources={len({source_id for source_id, _, _ in states[dataset_id].source_shards})}, "
@@ -1433,12 +1505,21 @@ def build_rotation_controller_and_sampler(
 
     controller = DatasetRotationController(states=states, seed=seed)
     if balanced_concept_batches and len(states) >= 2:
-        sampler = BalancedConceptBatchSampler(
-            datasets=datasets,
-            concat_dataset=concat_dataset,
-            controller=controller,
-            seed=seed,
-        )
+        if concept_batch_mode == 'round_robin':
+            sampler = RoundRobinConceptBatchSampler(
+                datasets=datasets,
+                concat_dataset=concat_dataset,
+                controller=controller,
+                seed=seed,
+                batches_per_step=concept_batches_per_step,
+            )
+        else:
+            sampler = BalancedConceptBatchSampler(
+                datasets=datasets,
+                concat_dataset=concat_dataset,
+                controller=controller,
+                seed=seed,
+            )
     else:
         sampler = RotationAwareSampler(
             datasets=datasets,

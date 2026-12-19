@@ -74,6 +74,7 @@ export const defaultInverseDOPFields = {
   inverse_dop_preserve_multiplier: 0.5,
   inverse_dop_preserve_prob: 1.0,
   inverse_dop_balanced_batches: true,
+  inverse_dop_batch_mode: 'balanced' as 'standard' | 'balanced' | 'round_robin',
   inverse_dop_group_size: 24,
 };
 

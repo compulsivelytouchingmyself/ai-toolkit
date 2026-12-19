@@ -339,6 +339,78 @@ class TestDatasetRotation(unittest.TestCase):
                     concept_group_size=4,
                 )
 
+    def test_round_robin_character_batches_advance_one_concept_per_step(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw = []
+            for concept in ("amber", "loren", "jessica", "raven"):
+                source_id = f"{concept}_source"
+                source_dir = os.path.join(tmpdir, source_id)
+                create_image_folder(source_dir, source_id, [(64, 64)] * 4)
+                raw.append({
+                    "folder_path": source_dir,
+                    "rotation_group": source_id,
+                    "concept_group_id": concept,
+                    "resolution": 64,
+                    "buckets": True,
+                    "num_workers": 0,
+                    "rotation": {"enabled": True, "trigger_mode": "manual"},
+                })
+
+            dl = get_dataloader_from_datasets(
+                raw,
+                batch_size=99,
+                sd=DummySD(),
+                pool_datasets=False,
+                balanced_concept_batches=True,
+                concept_group_size=4,
+                concept_batch_mode="round_robin",
+                concept_batches_per_step=1,
+            )
+
+            self.assertEqual(dl.effective_batch_size, 1)
+            iterator = iter(dl)
+            observed = []
+            for _ in range(8):
+                batch = next(iterator)
+                try:
+                    self.assertEqual(len(batch.file_items), 1)
+                    observed.append(batch.rotation_dataset_ids[0])
+                finally:
+                    batch.cleanup()
+            self.assertEqual(
+                observed,
+                [
+                    "amber_source", "loren_source", "jessica_source", "raven_source",
+                    "amber_source", "loren_source", "jessica_source", "raven_source",
+                ],
+            )
+
+            accumulated = get_dataloader_from_datasets(
+                raw,
+                batch_size=99,
+                sd=DummySD(),
+                pool_datasets=False,
+                balanced_concept_batches=True,
+                concept_group_size=4,
+                concept_batch_mode="round_robin",
+                concept_batches_per_step=2,
+            )
+            iterator = iter(accumulated)
+            repeated = []
+            for _ in range(8):
+                batch = next(iterator)
+                try:
+                    repeated.append(batch.rotation_dataset_ids[0])
+                finally:
+                    batch.cleanup()
+            self.assertEqual(
+                repeated,
+                [
+                    "amber_source", "amber_source", "loren_source", "loren_source",
+                    "jessica_source", "jessica_source", "raven_source", "raven_source",
+                ],
+            )
+
     def test_train_config_dataset_rotation_inheritance(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             d1 = os.path.join(tmpdir, "d1_default")
@@ -444,6 +516,21 @@ class TestDatasetRotation(unittest.TestCase):
                 ["amber", "amber", "amber", "loren", "loren", "loren"],
             )
             self.assertTrue(all(ds.rotation.enabled for ds in proc.datasets))
+
+            round_robin_config = OrderedDict(config)
+            round_robin_config["train"] = OrderedDict(config["train"])
+            round_robin_config["train"]["inverse_dop_batch_mode"] = "round_robin"
+            round_robin_job = SimpleNamespace(
+                name="test_round_robin_inverse_dop",
+                meta=OrderedDict(),
+                raw_config=dict(round_robin_config),
+                training_folder=tmpdir,
+                log_dir=None,
+                training_seed=42,
+            )
+            round_robin_proc = BaseSDTrainProcess(0, round_robin_job, round_robin_config)
+            self.assertEqual(round_robin_proc.train_config.batch_size, 1)
+            self.assertEqual(round_robin_proc.train_config.inverse_dop_batch_mode, "round_robin")
 
             six_token_config = OrderedDict(config)
             six_token_config["datasets"] = [

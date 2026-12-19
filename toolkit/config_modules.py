@@ -593,6 +593,10 @@ class TrainConfig:
         # One item from every logical concept in each optimizer batch. Inverse DOP
         # is already opt-in, so this defaults on inside that experimental workflow.
         self.inverse_dop_balanced_batches: bool = bool(kwargs.get('inverse_dop_balanced_batches', True))
+        legacy_batch_mode = 'balanced' if self.inverse_dop_balanced_batches else 'standard'
+        self.inverse_dop_batch_mode: str = str(
+            kwargs.get('inverse_dop_batch_mode', legacy_batch_mode)
+        ).strip().lower()
         self.inverse_dop_group_size: int = int(kwargs.get('inverse_dop_group_size', 24))
         
         # legacy
@@ -1873,6 +1877,11 @@ def validate_configs(
         if train_config.inverse_dop_group_size < 1:
             raise ValueError(
                 f"inverse_dop_group_size must be >= 1, got {train_config.inverse_dop_group_size}"
+            )
+        if train_config.inverse_dop_batch_mode not in ('standard', 'balanced', 'round_robin'):
+            raise ValueError(
+                "inverse_dop_batch_mode must be one of standard, balanced, or round_robin; "
+                f"got {train_config.inverse_dop_batch_mode}"
             )
         if train_config.train_text_encoder:
             raise ValueError("inverse_dop is not supported with train_text_encoder")

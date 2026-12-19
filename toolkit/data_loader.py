@@ -836,6 +836,8 @@ def get_dataloader_from_datasets(
         pool_datasets: bool = False,
         balanced_concept_batches: bool = False,
         concept_group_size: int = 24,
+        concept_batch_mode: str = 'balanced',
+        concept_batches_per_step: int = 1,
 ) -> DataLoader:
     if dataset_options is None or len(dataset_options) == 0:
         return None
@@ -877,6 +879,7 @@ def get_dataloader_from_datasets(
     }
     balanced_active = bool(
         balanced_concept_batches
+        and concept_batch_mode in ('balanced', 'round_robin')
         and len(logical_concept_ids) >= 2
         and len(rotation_non_reg) == len([c for c in dataset_config_list if not c.is_reg])
     )
@@ -987,6 +990,8 @@ def get_dataloader_from_datasets(
             concatenated_dataset,
             balanced_concept_batches=balanced_active,
             concept_group_size=concept_group_size,
+            concept_batch_mode=concept_batch_mode,
+            concept_batches_per_step=concept_batches_per_step,
         )
         if balanced_active:
             data_loader = DataLoader(
@@ -995,7 +1000,9 @@ def get_dataloader_from_datasets(
                 collate_fn=dto_collation,
                 **dataloader_kwargs
             )
-            data_loader.effective_batch_size = len(logical_concept_ids)
+            data_loader.effective_batch_size = (
+                1 if concept_batch_mode == 'round_robin' else len(logical_concept_ids)
+            )
         else:
             data_loader = DataLoader(
                 concatenated_dataset,

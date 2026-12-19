@@ -245,6 +245,7 @@ export interface TrainConfig {
   inverse_dop_preserve_multiplier?: number;
   inverse_dop_preserve_prob?: number;
   inverse_dop_balanced_batches?: boolean;
+  inverse_dop_batch_mode?: 'standard' | 'balanced' | 'round_robin';
   inverse_dop_group_size?: number;
   switch_boundary_every: number;
   loss_type: 'mse' | 'mae' | 'wavelet' | 'stepped';

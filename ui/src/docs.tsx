@@ -610,6 +610,17 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'train.inverse_dop_batch_mode': {
+    title: 'Character Training Schedule',
+    description: (
+      <>
+        Controls how logical characters enter training. <strong>All Characters in Same Batch</strong> sends one image
+        from every character together. <strong>One Character Per Step</strong> uses batch size 1 and cycles through the
+        characters in stable round-robin order, returning to the first character after the last. Physical source
+        folders and their rotation groups remain independent in both modes.
+      </>
+    ),
+  },
   'train.inverse_dop_teacher_source': {
     title: 'Peer Teacher Source',
     description: (

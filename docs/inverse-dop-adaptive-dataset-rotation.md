@@ -416,6 +416,7 @@ datasets:
 train:
   inverse_dop: true
   inverse_dop_balanced_batches: true
+  inverse_dop_batch_mode: balanced  # balanced | round_robin | standard
   inverse_dop_group_size: 24
   inverse_dop_auto_peers: true
   inverse_dop_teacher_source: ema

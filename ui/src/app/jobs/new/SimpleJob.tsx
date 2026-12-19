@@ -1145,7 +1145,12 @@ export default function SimpleJob({
                   const hasLoraPreserveWarning =
                     Boolean(trainCfg.inverse_dop_preserve_negative) && invTeacher === 'lora';
                   const hasNoPeersWarning = !resolvedConceptPeers.some(p => p.peers.length > 0);
-                  const balancedBatches = trainCfg.inverse_dop_balanced_batches !== false;
+                  const conceptBatchMode =
+                    trainCfg.inverse_dop_balanced_batches === false
+                      ? 'standard'
+                      : trainCfg.inverse_dop_batch_mode || 'balanced';
+                  const balancedBatches = conceptBatchMode !== 'standard';
+                  const roundRobinBatches = conceptBatchMode === 'round_robin';
                   const nonRegDatasets = jobConfig.config.process[0].datasets.filter(ds => !ds.is_reg);
                   const globalTrigger = jobConfig.config.process[0].trigger_word?.trim() || '';
                   const logicalConceptIds = new Set(
@@ -1164,7 +1169,7 @@ export default function SimpleJob({
                   const resolutionSignatures = new Set(
                     nonRegDatasets.map(ds => JSON.stringify([...(ds.resolution || [])].sort((a, b) => a - b))),
                   );
-                  const hasResolutionMismatch = balancedBatches && resolutionSignatures.size > 1;
+                  const hasResolutionMismatch = conceptBatchMode === 'balanced' && resolutionSignatures.size > 1;
                   const hasAnyWarning =
                     hasTrainTextEncoderWarning ||
                     hasMissingEmaWarning ||
@@ -1252,8 +1257,12 @@ export default function SimpleJob({
 
                       {balancedBatches && (
                         <div className="rounded-lg border border-blue-500/30 bg-blue-950/20 p-3 text-xs text-blue-100">
-                          Effective training batch size will be <strong>{logicalConceptIds.size}</strong>: one item from
-                          each logical character per batch. Each character contributes complete groups of{' '}
+                          Effective training batch size will be{' '}
+                          <strong>{roundRobinBatches ? 1 : logicalConceptIds.size}</strong>:{' '}
+                          {roundRobinBatches
+                            ? 'one logical character per training step, cycling through the characters in order.'
+                            : 'one item from each logical character in the same batch.'}{' '}
+                          Each character contributes complete groups of{' '}
                           <strong>{trainCfg.inverse_dop_group_size ?? 24}</strong> source objects; unmatched extras stay
                           in the runtime reserve buffer. Equal-size character datasets are strongly recommended.
                         </div>
@@ -1439,12 +1448,22 @@ export default function SimpleJob({
 
                         <div>
                           <FormGroup label="Peers &amp; Retention">
-                            <Checkbox
-                              label="One Item Per Character / Batch"
-                              checked={balancedBatches}
-                              onChange={value =>
-                                setJobConfig(value, 'config.process[0].train.inverse_dop_balanced_batches')
-                              }
+                            <SelectInput
+                              label="Character Training Schedule"
+                              docKey="train.inverse_dop_batch_mode"
+                              value={conceptBatchMode}
+                              onChange={value => {
+                                setJobConfig(value, 'config.process[0].train.inverse_dop_batch_mode');
+                                setJobConfig(
+                                  value !== 'standard',
+                                  'config.process[0].train.inverse_dop_balanced_batches',
+                                );
+                              }}
+                              options={[
+                                { value: 'balanced', label: 'All Characters in Same Batch' },
+                                { value: 'round_robin', label: 'One Character Per Step (Round Robin)' },
+                                { value: 'standard', label: 'Standard Dataset Sampling' },
+                              ]}
                             />
                             {balancedBatches && (
                               <NumberInput
